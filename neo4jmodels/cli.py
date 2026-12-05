@@ -8,6 +8,7 @@ import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -17,26 +18,39 @@ from neo4jmodels.config import ImportConfig, load_config
 from neo4jmodels.env import load_neo4j_env, load_sql_env
 from neo4jmodels.errors import ConfigError
 from neo4jmodels.pipeline import PHASES, Importer, Phase
+from neo4jmodels.rejects import RejectLimitExceeded, RejectLog
 from neo4jmodels.sink import DryRunSink, Neo4jSink, Sink
 from neo4jmodels.source import SourceRegistry
+from neo4jmodels.verify import Neo4jGraphReader, Verifier, VerifyReport
 
 logger = logging.getLogger("mysql2neo4j")
 
-EXIT_OK, EXIT_FAILED, EXIT_CONFIG = 0, 1, 2
+EXIT_OK, EXIT_FAILED, EXIT_CONFIG, EXIT_PROBLEMS = 0, 1, 2, 3
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="mysql2neo4j", description="Import MySQL tables into Neo4j as described by a YAML file."
+        prog="mysql2neo4j",
+        description="Import MySQL tables into Neo4j as described by a YAML file.",
+        epilog="Exit codes: 0 success, 1 failed, 2 configuration error, "
+        "3 finished with rejected/unmatched rows or verification differences.",
     )
     parser.add_argument("config", type=Path, help="YAML import configuration")
-    parser.add_argument("--dry-run", action="store_true", help="read and transform, write nothing to Neo4j")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="read and transform, write nothing to Neo4j")
+    mode.add_argument("--verify-only", action="store_true", help="only compare the graph with the source")
+    parser.add_argument(
+        "--verify", action="store_true", help="compare the graph with the source after importing"
+    )
     parser.add_argument("--batch-size", type=int, help="rows per page (overrides 'limit' in the YAML)")
-    parser.add_argument("--only", choices=PHASES, help="import only nodes or only relations")
+    parser.add_argument("--only", choices=PHASES, help="import (or verify) only nodes or only relations")
     parser.add_argument("--resume", action="store_true", help="continue from the last checkpoint")
     parser.add_argument(
-        "--log-dir", type=Path, default=Path("logs"), help="log and checkpoint folder (default: logs)"
+        "--max-rejects", type=int, help="stop when more rows than this are rejected (default: no limit)"
+    )
+    parser.add_argument(
+        "--log-dir", type=Path, default=Path("logs"), help="folder for logs, checkpoints and reports"
     )
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     parser.add_argument("--env-file", type=Path, default=Path(".env"), help="dotenv file (default: .env)")
@@ -55,14 +69,12 @@ def setup_logging(log_file: Path, level: str) -> None:
     logging.getLogger("neo4j").setLevel(logging.WARNING)
 
 
-def _sql_envs(config: ImportConfig) -> SourceRegistry:
+def _registry(config: ImportConfig) -> SourceRegistry:
     names = dict.fromkeys(spec.env for spec in [*config.nodes, *config.relations])
     return SourceRegistry({name: load_sql_env(name) for name in names})
 
 
-def _sink(dry_run: bool) -> Sink:
-    if dry_run:
-        return DryRunSink()
+def _connect_neo4j() -> tuple[Any, str | None]:
     from neo4j import GraphDatabase
 
     env = load_neo4j_env()
@@ -73,54 +85,108 @@ def _sink(dry_run: bool) -> Sink:
         driver.close()
         raise
     logger.info("Connected to Neo4j at %s as %s", env.neo_conn, env.neo_account)
-    return Neo4jSink(driver, env.neo_database)
+    return driver, env.neo_database
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.batch_size is not None and args.batch_size <= 0:
-        build_parser().error("--batch-size must be positive")
+        parser.error("--batch-size must be positive")
+    if args.max_rejects is not None and args.max_rejects < 0:
+        parser.error("--max-rejects must not be negative")
+    if args.verify and (args.dry_run or args.verify_only):
+        parser.error("--verify cannot be combined with --dry-run or --verify-only")
+
     stem = args.config.stem
     setup_logging(args.log_dir / f"{stem}.log", args.log_level)
     if args.env_file.exists():
         load_dotenv(args.env_file)
 
     phases: tuple[Phase, ...] = (args.only,) if args.only else PHASES
+    importing = not args.verify_only
+    verifying = args.verify or args.verify_only
     registry: SourceRegistry | None = None
-    sink: Sink | None = None
+    driver: Any = None
+    rejects: RejectLog | None = None
+    report: VerifyReport | None = None
+    import_problems = verify_problems = 0
     try:
         config = load_config(args.config)
-        config_hash = hashlib.sha256(args.config.read_bytes()).hexdigest()
-        checkpoint_path = None if args.dry_run else args.log_dir / f"{stem}.checkpoint.json"
-        checkpoint = Checkpoint.open(checkpoint_path, config_hash, args.resume)
-        registry = _sql_envs(config)
-        sink = _sink(args.dry_run)
-        importer = Importer(
-            config, registry, sink, checkpoint, batch_size=args.batch_size, retry_attempts=args.retries
-        )
-        logger.info(
-            "Import started: file=%s phases=%s dry_run=%s", args.config, ",".join(phases), args.dry_run
-        )
-        stats = importer.run(phases)
+        registry = _registry(config)
+        database: str | None = None
+        if not args.dry_run:
+            driver, database = _connect_neo4j()
+
+        if importing:
+            config_hash = hashlib.sha256(args.config.read_bytes()).hexdigest()
+            checkpoint_path = None if args.dry_run else args.log_dir / f"{stem}.checkpoint.json"
+            checkpoint = Checkpoint.open(checkpoint_path, config_hash, args.resume)
+            rejects_path = None if args.dry_run else args.log_dir / f"{stem}.rejects.jsonl"
+            rejects = RejectLog(rejects_path, append=args.resume, max_rejects=args.max_rejects)
+            sink: Sink = DryRunSink() if args.dry_run else Neo4jSink(driver, database)
+            importer = Importer(
+                config,
+                registry,
+                sink,
+                checkpoint,
+                rejects,
+                batch_size=args.batch_size,
+                retry_attempts=args.retries,
+            )
+            logger.info(
+                "Import started: file=%s phases=%s dry_run=%s", args.config, ",".join(phases), args.dry_run
+            )
+            stats = importer.run(phases)
+            for item in stats.values():
+                logger.info("  %s", item.summary())
+            checkpoint.clear()
+            import_problems = sum(s.problems for s in stats.values())
+            if rejects.count:
+                logger.warning("%d row(s) rejected; details in %s", rejects.count, rejects_path)
+            status = "completed_with_problems" if import_problems else "success"
+            log = logger.warning if import_problems else logger.info
+            log("Import finished: file=%s status=%s", args.config, status)
+
+        if verifying:
+            report_path = args.log_dir / f"{stem}.verify.jsonl"
+            report = VerifyReport(report_path)
+            verifier = Verifier(
+                config,
+                registry,
+                Neo4jGraphReader(driver, database),
+                report,
+                batch_size=args.batch_size,
+                retry_attempts=args.retries,
+            )
+            logger.info("Verification started: file=%s phases=%s", args.config, ",".join(phases))
+            results = verifier.run(phases)
+            verify_problems = sum(s.problems for s in results.values())
+            if verify_problems:
+                logger.warning(
+                    "Verification found %d difference(s); details in %s", verify_problems, report_path
+                )
+            else:
+                logger.info("Verification passed: the graph matches the source")
     except ConfigError as exc:
         logger.error("Configuration error: %s", exc)
         return EXIT_CONFIG
     except KeyboardInterrupt:
         logger.error("Interrupted; rerun with --resume to continue")
         return EXIT_FAILED
+    except RejectLimitExceeded as exc:
+        logger.error("Import stopped: %s; rerun with --resume after fixing the data", exc)
+        return EXIT_FAILED
     except Exception:
-        logger.exception("Import failed: file=%s; rerun with --resume to continue", args.config)
+        logger.exception("Failed: file=%s; rerun with --resume to continue an import", args.config)
         return EXIT_FAILED
     finally:
-        if sink is not None:
-            sink.close()
-        if registry is not None:
-            registry.dispose()
+        for closable in (rejects, report, driver, registry):
+            if closable is not None:
+                (closable.dispose if isinstance(closable, SourceRegistry) else closable.close)()
 
-    for item in stats.values():
-        logger.info("  %s", item.summary())
-    checkpoint.clear()
-    logger.info("Import finished: file=%s status=success", args.config)
+    if import_problems or verify_problems:
+        return EXIT_PROBLEMS
     return EXIT_OK
 
 

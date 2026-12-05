@@ -4,12 +4,17 @@ Writing every node before any relationship guarantees that a relationship's
 end nodes already exist when it is written, whatever page they came from.
 Specs that read the same rows (same env, model, mode and conditions) share
 one query per page.
+
+When Neo4j refuses a batch because of the values in some rows, the batch is
+split in halves until the bad rows are isolated: the good rows are written
+and the bad ones are recorded in the reject log.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -17,6 +22,7 @@ from neo4jmodels.checkpoint import Checkpoint
 from neo4jmodels.config import ImportConfig, NodeSpec, RelationSpec, SourceSpec
 from neo4jmodels.errors import ConfigError
 from neo4jmodels.formatter import Formatter, build_formatter
+from neo4jmodels.rejects import RejectLog, describe_error, is_row_error
 from neo4jmodels.retry import call_with_retry
 from neo4jmodels.sink import SchemaTarget, Sink
 from neo4jmodels.source import SourceRegistry, TableReader, build_where
@@ -28,6 +34,14 @@ Phase = Literal["nodes", "relations"]
 PHASES: tuple[Phase, ...] = ("nodes", "relations")
 Row = dict[str, Any]
 
+#: Isolating stops when this many rows failed one by one and none succeeded:
+#: the problem is then the statement or the data model, not a few rows.
+SYSTEMIC_THRESHOLD = 10
+
+
+class SystemicWriteError(Exception):
+    """Every row tried failed the same way: not a bad-row problem."""
+
 
 @dataclass
 class SpecStats:
@@ -37,6 +51,12 @@ class SpecStats:
     rows_skipped: int = 0
     written: int = 0
     unmatched: int = 0
+    rejected: int = 0
+
+    @property
+    def problems(self) -> int:
+        """Source rows that should be in the graph but were not written."""
+        return self.unmatched + self.rejected
 
     def summary(self) -> str:
         text = (
@@ -45,6 +65,8 @@ class SpecStats:
         )
         if self.unmatched:
             text += f" unmatched={self.unmatched}"
+        if self.rejected:
+            text += f" rejected={self.rejected}"
         return text
 
 
@@ -53,6 +75,14 @@ class Task:
     name: str
     spec: SourceSpec
     formatter: Formatter
+
+    def key_fields(self) -> list[str]:
+        """Fields that must be non-empty for the row to be written."""
+        spec = self.spec
+        if isinstance(spec, NodeSpec):
+            return spec.key_properties if spec.map_create_mode == "merge" else []
+        assert isinstance(spec, RelationSpec)
+        return [*spec.start_key, *spec.end_key]
 
 
 @dataclass
@@ -64,28 +94,50 @@ class Group:
     tasks: list[Task] = field(default_factory=list)
 
 
-class Importer:
+@dataclass
+class Prepared:
+    rows: list[Row]
+    filtered: int
+    skipped: int
+
+
+def prepare(task: Task, page: list[Row], quiet: bool = False) -> Prepared:
+    """Format, clean and convert a page for one spec; drop rows with empty keys."""
+    rows = [task.formatter(r) for r in page]
+    rows = apply_actions(rows, task.spec.df_action_map)
+    rows = [to_neo4j_row(r) for r in rows]
+    filtered = len(page) - len(rows)
+    if not rows:
+        return Prepared(rows, filtered, 0)
+    key_fields = task.key_fields()
+    missing = [k for k in key_fields if k not in rows[0]]
+    if missing:
+        raise ConfigError(
+            f"{task.name}: key field(s) {missing} are not in the formatted rows; available: {sorted(rows[0])}"
+        )
+    kept = [r for r in rows if not any(is_empty(r[k]) for k in key_fields)]
+    skipped = len(rows) - len(kept)
+    if skipped and not quiet:
+        logger.warning("%s: skipped %d row(s) with an empty key %s", task.name, skipped, key_fields)
+    return Prepared(kept, filtered, skipped)
+
+
+class Planner:
+    """Groups specs by source and builds the readers; shared by import and verify."""
+
     def __init__(
         self,
         config: ImportConfig,
         registry: SourceRegistry,
-        sink: Sink,
-        checkpoint: Checkpoint | None = None,
-        *,
         batch_size: int | None = None,
         retry_attempts: int = 5,
         retry_delay: float = 1.0,
     ) -> None:
         self.config = config
         self.registry = registry
-        self.sink = sink
-        self.checkpoint = checkpoint or Checkpoint(None, "")
         self.batch_size = batch_size or config.limit
         self.retry_attempts = retry_attempts
         self.retry_delay = retry_delay
-        self.stats: dict[str, SpecStats] = {}
-
-    # -- planning ---------------------------------------------------------
 
     def plan(self, phases: Collection[Phase] = PHASES) -> list[Group]:
         groups: list[Group] = []
@@ -100,15 +152,8 @@ class Importer:
                     by_source[key] = Group(f"{phase}[{index}]", phase, spec.env, spec.model_name)
                     groups.append(by_source[key])
                 formatter = build_formatter(spec, self.registry.env(spec.env).formatter_base_model)
-                by_source[key].tasks.append(Task(self._task_name(phase, index, spec), spec, formatter))
+                by_source[key].tasks.append(Task(task_name(phase, index, spec), spec, formatter))
         return groups
-
-    @staticmethod
-    def _task_name(phase: Phase, index: int, spec: SourceSpec) -> str:
-        if isinstance(spec, NodeSpec):
-            return f"{phase}[{index}] {spec.label}"
-        assert isinstance(spec, RelationSpec)
-        return f"{phase}[{index}] {spec.relation_name}"
 
     def schema_targets(self) -> list[SchemaTarget]:
         targets: dict[SchemaTarget, None] = {}
@@ -120,7 +165,7 @@ class Importer:
                 targets[(key[0], tuple(key[1:]))] = None
         return list(targets)
 
-    def _reader(self, group: Group) -> TableReader:
+    def reader(self, group: Group) -> TableReader:
         model = self.registry.model(group.env, group.model_name)
         first = group.tasks[0].spec
         columns: list[str] | None = []
@@ -138,74 +183,106 @@ class Importer:
             self.config.offset,
         )
 
-    # -- running ----------------------------------------------------------
-
-    def run(self, phases: Collection[Phase] = PHASES) -> dict[str, SpecStats]:
-        groups = self.plan(phases)
-        if groups:
-            self.sink.ensure_schema(self.schema_targets(), self.config.schema_mode)
-        for group in groups:
-            self._run_group(group)
-        return self.stats
-
-    def _retry(self, fn: Any, description: str) -> Any:
+    def retry(self, fn: Callable[[], Any], description: str) -> Any:
         return call_with_retry(
             fn, description=description, attempts=self.retry_attempts, base_delay=self.retry_delay
         )
+
+    def pages(self, group: Group, cursor: Any = None) -> Iterator[tuple[list[Row], Any, bool]]:
+        """Yield ``(page, next_cursor, is_last)`` for a group, starting after ``cursor``."""
+        reader = self.reader(group)
+        mode = "keyset" if reader.keyset else "offset"
+        names = ", ".join(t.name for t in group.tasks)
+        logger.info("%s: reading %s (%s pagination) for %s", group.id, group.model_name, mode, names)
+        while True:
+            page, cursor = self.retry(functools.partial(reader.fetch, cursor), f"{group.id} read")
+            last = len(page) < self.batch_size
+            yield page, cursor, last
+            if last:
+                return
+
+
+def task_name(phase: Phase, index: int, spec: SourceSpec) -> str:
+    if isinstance(spec, NodeSpec):
+        return f"{phase}[{index}] {spec.label}"
+    assert isinstance(spec, RelationSpec)
+    return f"{phase}[{index}] {spec.relation_name}"
+
+
+@dataclass
+class _Isolation:
+    written: int = 0
+    ok_calls: int = 0
+    rejected: list[tuple[Row, BaseException]] = field(default_factory=list)
+
+
+class Importer:
+    def __init__(
+        self,
+        config: ImportConfig,
+        registry: SourceRegistry,
+        sink: Sink,
+        checkpoint: Checkpoint | None = None,
+        rejects: RejectLog | None = None,
+        *,
+        batch_size: int | None = None,
+        retry_attempts: int = 5,
+        retry_delay: float = 1.0,
+    ) -> None:
+        self.config = config
+        self.planner = Planner(config, registry, batch_size, retry_attempts, retry_delay)
+        self.sink = sink
+        self.checkpoint = checkpoint or Checkpoint(None, "")
+        self.rejects = rejects or RejectLog(None)
+        self.stats: dict[str, SpecStats] = {}
+
+    def run(self, phases: Collection[Phase] = PHASES) -> dict[str, SpecStats]:
+        groups = self.planner.plan(phases)
+        if groups:
+            self.sink.ensure_schema(self.planner.schema_targets(), self.config.schema_mode)
+        for group in groups:
+            self._run_group(group)
+        return self.stats
 
     def _run_group(self, group: Group) -> None:
         state = self.checkpoint.get(group.id)
         if state.get("done"):
             logger.info("%s: already done (checkpoint), skipping", group.id)
             return
-        reader = self._reader(group)
-        mode = "keyset" if reader.keyset else "offset"
-        names = ", ".join(t.name for t in group.tasks)
-        logger.info("%s: reading %s (%s pagination) for %s", group.id, group.model_name, mode, names)
-        cursor = state.get("cursor")
-        while True:
-            page, next_cursor = self._retry(lambda c=cursor: reader.fetch(c), f"{group.id} read")
+        for page, cursor, last in self.planner.pages(group, state.get("cursor")):
             for task in group.tasks:
                 self._process(task, page)
-            done = len(page) < self.batch_size
-            cursor = next_cursor
-            self.checkpoint.update(group.id, cursor=cursor, done=done)
-            if done:
-                break
+            self.checkpoint.update(group.id, cursor=cursor, done=last)
 
     def _process(self, task: Task, page: list[Row]) -> None:
         stats = self.stats.setdefault(task.name, SpecStats(task.name))
-        rows = [task.formatter(r) for r in page]
-        rows = apply_actions(rows, task.spec.df_action_map)
-        rows = [to_neo4j_row(r) for r in rows]
+        prepared = prepare(task, page)
         stats.rows_read += len(page)
-        stats.rows_filtered += len(page) - len(rows)
+        stats.rows_filtered += prepared.filtered
+        stats.rows_skipped += prepared.skipped
+        rows = prepared.rows
         if not rows:
             return
 
         spec = task.spec
+        write: Callable[[list[Row]], int]
         if isinstance(spec, NodeSpec):
-            key_fields = spec.key_properties if spec.map_create_mode == "merge" else []
+            write = functools.partial(self.sink.write_nodes, spec)
         else:
             assert isinstance(spec, RelationSpec)
-            key_fields = [*spec.start_key, *spec.end_key]
-        missing = [k for k in key_fields if k not in rows[0]]
-        if missing:
-            raise ConfigError(
-                f"{task.name}: key field(s) {missing} are not in the formatted rows; "
-                f"available: {sorted(rows[0])}"
-            )
-        kept = [r for r in rows if not any(is_empty(r[k]) for k in key_fields)]
-        skipped = len(rows) - len(kept)
-        if skipped:
-            logger.warning("%s: skipped %d row(s) with an empty key %s", task.name, skipped, key_fields)
-        stats.rows_skipped += skipped
+            write = functools.partial(self.sink.write_relationships, spec)
 
-        if isinstance(spec, NodeSpec):
-            written = self._retry(lambda: self.sink.write_nodes(spec, kept), f"{task.name} write")
-        else:
-            written = self._retry(lambda: self.sink.write_relationships(spec, kept), f"{task.name} write")
-            unmatched = len(kept) - written
+        iso = _Isolation()
+        self._write_isolating(task, rows, write, iso)
+        if iso.rejected and iso.ok_calls == 0 and len(rows) > 1:
+            raise self._systemic(task, iso)
+        for row, exc in iso.rejected:
+            stats.rejected += 1
+            self.rejects.write(task.name, row, exc)
+
+        sent = len(rows) - len(iso.rejected)
+        if isinstance(spec, RelationSpec):
+            unmatched = sent - iso.written
             if unmatched:
                 logger.warning(
                     "%s: %d relationship row(s) not written: start or end node not found",
@@ -213,7 +290,42 @@ class Importer:
                     unmatched,
                 )
             stats.unmatched += unmatched
-        stats.written += written
+        stats.written += iso.written
         logger.info(
-            "%s: page of %d row(s), %d written (total %d)", task.name, len(page), written, stats.written
+            "%s: page of %d row(s), %d written (total %d)",
+            task.name,
+            len(page),
+            iso.written,
+            stats.written,
+        )
+
+    def _write_isolating(
+        self, task: Task, rows: list[Row], write: Callable[[list[Row]], int], iso: _Isolation
+    ) -> None:
+        try:
+            written = self.planner.retry(lambda: write(rows), f"{task.name} write")
+        except Exception as exc:
+            if not is_row_error(exc):
+                raise
+            if len(rows) == 1:
+                iso.rejected.append((rows[0], exc))
+                if iso.ok_calls == 0 and len(iso.rejected) >= SYSTEMIC_THRESHOLD:
+                    raise self._systemic(task, iso) from exc
+                return
+            if not iso.rejected and not iso.ok_calls:
+                code, _ = describe_error(exc)
+                logger.warning("%s: batch of %d refused (%s); isolating bad rows", task.name, len(rows), code)
+            mid = len(rows) // 2
+            self._write_isolating(task, rows[:mid], write, iso)
+            self._write_isolating(task, rows[mid:], write, iso)
+            return
+        iso.written += written
+        iso.ok_calls += 1
+
+    @staticmethod
+    def _systemic(task: Task, iso: _Isolation) -> SystemicWriteError:
+        code, message = describe_error(iso.rejected[0][1])
+        return SystemicWriteError(
+            f"{task.name}: {len(iso.rejected)} row(s) failed one by one and none succeeded "
+            f"({code}: {message}); this looks like a configuration or data-model problem, not bad rows"
         )

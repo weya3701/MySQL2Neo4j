@@ -27,6 +27,9 @@ Full rewrite. See "從 1.x 升級" in README.md for migration notes.
 - No pandas / JSON round trip; indexes or unique constraints are created once at start-up.
 
 ### Added
+- Bad-row isolation: when Neo4j (or the driver) refuses a batch because of the values of some rows, the batch is split until those rows are found; the others are written and the refused ones go to `logs/<config>.rejects.jsonl`. A page where every row fails is reported as a configuration problem instead. `--max-rejects N` stops the import beyond N refused rows.
+- Verification (`--verify`, `--verify-only`): reads the source again and checks every node and relationship in Neo4j, reporting missing, unmatched, mismatched and duplicated keys to `logs/<config>.verify.jsonl`.
+- Exit code 3 when the run finished but data did not reach the graph (rejected rows, relationships without end nodes, or verification differences).
 - `mysql2neo4j` command (argparse): `--dry-run`, `--batch-size`, `--only`, `--resume`, `--log-dir`, `--log-level`, `--env-file`, `--retries`; exit codes 0 / 1 / 2.
 - Checkpoints in `logs/<config>.checkpoint.json` and `--resume`.
 - Retries with exponential backoff, only for transient errors (lost connections, deadlocks, Neo4j unavailable).
