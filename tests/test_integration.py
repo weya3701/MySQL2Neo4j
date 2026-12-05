@@ -229,3 +229,41 @@ def test_verify_passes_after_import_and_finds_tampering(mysql, neo4j, workdir):
     ]
     mismatch = next(i for i in issues if i["kind"] == "mismatched")
     assert mismatch["diff"] == {"年齡": [30, 99]}
+
+
+SAME_LABEL_YAML = """
+nodes:
+  - model_name: DemoUser
+    formatter_conf: {attrs: {idcode: 編碼, age: 年齡}}
+    merge_keys: [平行測試, 編碼]
+    model_conditions: [{attr: age, operation: lt, value: 35}]
+  - model_name: DemoUser
+    formatter_conf: {attrs: {idcode: 編碼, name: 名}}
+    merge_keys: [平行測試, 編碼]
+  - model_name: DemoUser
+    formatter_conf: {attrs: {idcode: 編碼}}
+    merge_keys: [平行測試, 編碼]
+    model_conditions: [{attr: age, operation: gte, value: 35}]
+"""
+
+
+def test_parallel_import_and_verify(mysql, neo4j, workdir):
+    with mysql.begin() as conn:
+        conn.execute(
+            text("INSERT INTO demo_user (full_name, age, id_code, name) VALUES (:f, :a, :i, :n)"),
+            [{"f": f"使用者{i}", "a": i % 80, "i": f"P{i:05d}", "n": f"名{i}"} for i in range(3000)],
+        )
+    args = ["--workers", "4", "--batch-size", "250", "--verify"]
+    assert cli.main(["demo.yaml", *args]) == cli.EXIT_OK
+    log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
+    assert "Verification passed" in log and "parallel lane" in log
+    assert _query(neo4j, "MATCH (n:客戶) RETURN count(n) AS n")[0]["n"] == 3004
+
+    # Three groups merge into the same label without a unique constraint:
+    # they must be serialized, so no duplicate nodes appear.
+    (workdir / "same.yaml").write_text(SAME_LABEL_YAML, encoding="utf-8")
+    assert cli.main(["same.yaml", *args]) == cli.EXIT_OK
+    dupes = _query(
+        neo4j, "MATCH (n:平行測試) WITH n.編碼 AS k, count(*) AS c WHERE c > 1 RETURN count(k) AS n"
+    )
+    assert dupes[0]["n"] == 0

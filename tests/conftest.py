@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +13,7 @@ from examples.sql_models import Base, DemoUser
 from neo4jmodels.config import NodeSpec, RelationSpec
 from neo4jmodels.env import SQLEnv
 from neo4jmodels.source import SourceRegistry
-from neo4jmodels.verify import Found
+from neo4jmodels.verify import Problem, diff_properties
 
 DEMO_ROWS = [
     ("王小明", 30, "C001", "小明"),
@@ -85,6 +87,13 @@ class FakeSink:
         self.bad_values: set[Any] = set()
         self.calls = 0
         self.closed = False
+        # Concurrency tracking: each write sleeps ``delay`` seconds outside the lock.
+        self.delay = 0.0
+        self.active = 0
+        self.max_active = 0
+        self.active_by_label: dict[str, int] = {}
+        self.max_by_label: dict[str, int] = {}
+        self._lock = threading.RLock()
 
     def _check(self, rows: list[dict[str, Any]]) -> None:
         self.calls += 1
@@ -95,10 +104,40 @@ class FakeSink:
                 if isinstance(value, str) and value in self.bad_values:
                     raise ValueError(f"bad value {value!r}")
 
+    def _enter(self, target: str) -> None:
+        with self._lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            n = self.active_by_label[target] = self.active_by_label.get(target, 0) + 1
+            self.max_by_label[target] = max(self.max_by_label.get(target, 0), n)
+        if self.delay:
+            time.sleep(self.delay)
+
+    def _leave(self, target: str) -> None:
+        with self._lock:
+            self.active -= 1
+            self.active_by_label[target] -= 1
+
+    def write_nodes(self, spec: NodeSpec, rows: list[dict[str, Any]]) -> int:
+        self._enter(spec.label)
+        try:
+            with self._lock:
+                return self._write_nodes(spec, rows)
+        finally:
+            self._leave(spec.label)
+
+    def write_relationships(self, spec: RelationSpec, rows: list[dict[str, Any]]) -> int:
+        self._enter(spec.relation_name)
+        try:
+            with self._lock:
+                return self._write_relationships(spec, rows)
+        finally:
+            self._leave(spec.relation_name)
+
     def ensure_schema(self, targets: Any, mode: str) -> None:
         self.schema.extend(targets)
 
-    def write_nodes(self, spec: NodeSpec, rows: list[dict[str, Any]]) -> int:
+    def _write_nodes(self, spec: NodeSpec, rows: list[dict[str, Any]]) -> int:
         self._check(rows)
         self.events.append(("nodes", spec.label, rows))
         store = self.nodes.setdefault(spec.label, {})
@@ -110,7 +149,7 @@ class FakeSink:
                 del props[k]
         return len(rows)
 
-    def write_relationships(self, spec: RelationSpec, rows: list[dict[str, Any]]) -> int:
+    def _write_relationships(self, spec: RelationSpec, rows: list[dict[str, Any]]) -> int:
         self._check(rows)
         self.events.append(("relations", spec.relation_name, rows))
         start = self.nodes.get(spec.start_node_key[0], {})
@@ -129,29 +168,37 @@ class FakeSink:
 
 
 class FakeGraph:
-    """GraphReader over a FakeSink."""
+    """GraphReader over a FakeSink, with the semantics of the Cypher comparison."""
 
     def __init__(self, sink: FakeSink) -> None:
         self.sink = sink
 
-    def fetch_nodes(self, spec: NodeSpec, rows: list[dict[str, Any]]) -> list[Found]:
+    def check_nodes(self, spec: NodeSpec, rows: list[dict[str, Any]]) -> dict[int, Problem]:
         store = self.sink.nodes.get(spec.label, {})
-        result = []
-        for r in rows:
+        problems = {}
+        for i, r in enumerate(rows):
             props = store.get(tuple(r[k] for k in spec.key_properties))
-            result.append(Found(0 if props is None else 1, props))
-        return result
+            if props is None:
+                problems[i] = Problem(0)
+            elif diff := diff_properties(r, props):
+                problems[i] = Problem(1, diff)
+        return problems
 
-    def fetch_relationships(self, spec: RelationSpec, rows: list[dict[str, Any]]) -> list[Found]:
+    def check_relationships(
+        self, spec: RelationSpec, rows: list[dict[str, Any]], compare: bool
+    ) -> dict[int, Problem]:
         start = self.sink.nodes.get(spec.start_node_key[0], {})
         end = self.sink.nodes.get(spec.end_node_key[0], {})
         store = self.sink.rels.get(spec.relation_name, {})
-        result = []
-        for r in rows:
+        problems = {}
+        for i, r in enumerate(rows):
             s, e = tuple(r[k] for k in spec.start_key), tuple(r[k] for k in spec.end_key)
             props = store.get((s, e))
-            result.append(Found(0 if props is None else 1, props, s in start, e in end))
-        return result
+            has_start, has_end = s in start, e in end
+            diff = diff_properties(r, props) if compare and props is not None else {}
+            if not (has_start and has_end) or props is None or diff:
+                problems[i] = Problem(0 if props is None else 1, diff, has_start, has_end)
+        return problems
 
     def count_nodes(self, label: str) -> int:
         return len(self.sink.nodes.get(label, {}))

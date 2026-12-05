@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import logging
 import os
+import threading
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ class Checkpoint:
         self.path = path
         self.config_hash = config_hash
         self.groups: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
 
     @classmethod
     def open(cls, path: Path | None, config_hash: str, resume: bool) -> Checkpoint:
@@ -68,13 +70,20 @@ class Checkpoint:
         return checkpoint
 
     def get(self, group_id: str) -> dict[str, Any]:
-        return self.groups.get(group_id, {})
+        with self._lock:
+            return dict(self.groups.get(group_id, {}))
 
     def update(self, group_id: str, **state: Any) -> None:
-        self.groups.setdefault(group_id, {}).update(state)
-        self.save()
+        """Record a group's progress; safe to call from several threads."""
+        with self._lock:
+            self.groups.setdefault(group_id, {}).update(state)
+            self._save()
 
     def save(self) -> None:
+        with self._lock:
+            self._save()
+
+    def _save(self) -> None:
         if self.path is None:
             return
         data = {"config_hash": self.config_hash, "groups": self.groups}

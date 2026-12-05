@@ -1,8 +1,9 @@
 """Checks the graph against the source after (or independently of) an import.
 
 The source is read again exactly as the import reads it (same formatter,
-``df_action_map`` and key filtering). For every row the matching node or
-relationship is looked up in Neo4j and compared:
+``df_action_map`` and key filtering). Each page is sent to Neo4j, which looks
+up every row's node or relationship, compares the properties itself and
+returns only the rows with a problem:
 
 * ``missing``    – no node / relationship with that key;
 * ``unmatched``  – (relationships) the start or end node does not exist;
@@ -18,10 +19,12 @@ Details go to ``logs/<config>.verify.jsonl``. Nodes written with
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import logging
 import math
-from collections.abc import Collection
+import threading
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Protocol
@@ -30,8 +33,9 @@ from neo4j import Driver, ManagedTransaction
 from neo4j.time import Duration
 
 from neo4jmodels import cypher
+from neo4jmodels.concurrency import Executor
 from neo4jmodels.config import ImportConfig, NodeSpec, RelationSpec
-from neo4jmodels.pipeline import PHASES, Phase, Planner, Task, prepare
+from neo4jmodels.pipeline import PHASES, Group, Phase, Planner, Task, prepare
 from neo4jmodels.source import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -41,17 +45,23 @@ Key = tuple[Any, ...]
 
 
 @dataclass
-class Found:
+class Problem:
+    """What is wrong with one source row in the graph (rows without problems are not returned)."""
+
     matches: int
-    props: Row | None
+    diff: dict[str, Any] = field(default_factory=dict)  # property -> value in the graph
     has_start: bool = True
     has_end: bool = True
 
 
 class GraphReader(Protocol):
-    def fetch_nodes(self, spec: NodeSpec, rows: list[Row]) -> list[Found]: ...
+    """Compares rows with the graph; returns the problems by row index."""
 
-    def fetch_relationships(self, spec: RelationSpec, rows: list[Row]) -> list[Found]: ...
+    def check_nodes(self, spec: NodeSpec, rows: list[Row]) -> dict[int, Problem]: ...
+
+    def check_relationships(
+        self, spec: RelationSpec, rows: list[Row], compare: bool
+    ) -> dict[int, Problem]: ...
 
     def count_nodes(self, label: str) -> int: ...
 
@@ -70,14 +80,20 @@ class Neo4jGraphReader:
         with self.driver.session(database=self.database) as session:
             return session.execute_read(work)
 
-    def fetch_nodes(self, spec: NodeSpec, rows: list[Row]) -> list[Found]:
-        query = cypher.fetch_nodes_query(spec.label, spec.key_properties)
-        payload = [{"i": i, "key": [r[k] for k in spec.key_properties]} for i, r in enumerate(rows)]
-        by_index = {rec["i"]: Found(rec["matches"], rec["props"]) for rec in self._read(query, rows=payload)}
-        return [by_index[i] for i in range(len(rows))]
+    def check_nodes(self, spec: NodeSpec, rows: list[Row]) -> dict[int, Problem]:
+        """The comparison runs in Neo4j: only rows with a problem come back."""
+        query = cypher.verify_nodes_query(spec.label, spec.key_properties)
+        payload = [
+            {"i": i, "key": [r[k] for k in spec.key_properties], "props": r} for i, r in enumerate(rows)
+        ]
+        payload = sendable(payload)
+        return {
+            rec["i"]: Problem(rec["matches"], _diff_map(rec["diff"]))
+            for rec in self._read(query, rows=payload)
+        }
 
-    def fetch_relationships(self, spec: RelationSpec, rows: list[Row]) -> list[Found]:
-        query = cypher.fetch_relationships_query(
+    def check_relationships(self, spec: RelationSpec, rows: list[Row], compare: bool) -> dict[int, Problem]:
+        query = cypher.verify_relationships_query(
             spec.relation_name,
             spec.start_node_key[0],
             spec.start_node_key[1:],
@@ -85,14 +101,19 @@ class Neo4jGraphReader:
             spec.end_node_key[1:],
         )
         payload = [
-            {"i": i, "start": [r[k] for k in spec.start_key], "end": [r[k] for k in spec.end_key]}
+            {
+                "i": i,
+                "start": [r[k] for k in spec.start_key],
+                "end": [r[k] for k in spec.end_key],
+                "props": r,
+            }
             for i, r in enumerate(rows)
         ]
-        by_index = {
-            rec["i"]: Found(rec["matches"], rec["props"], rec["has_start"], rec["has_end"])
-            for rec in self._read(query, rows=payload)
+        payload = sendable(payload)
+        return {
+            rec["i"]: Problem(rec["matches"], _diff_map(rec["diff"]), rec["has_start"], rec["has_end"])
+            for rec in self._read(query, rows=payload, compare=compare)
         }
-        return [by_index[i] for i in range(len(rows))]
 
     def count_nodes(self, label: str) -> int:
         return int(self._read(cypher.count_label_query(label))[0]["total"])
@@ -101,7 +122,30 @@ class Neo4jGraphReader:
         return int(self._read(cypher.count_type_query(rel_type))[0]["total"])
 
 
-# -- comparison ---------------------------------------------------------------
+_INT64 = (-(2**63), 2**63 - 1)
+
+
+def sendable(value: Any) -> Any:
+    """Make a value safe to send as a query parameter.
+
+    Integers beyond 64 bits cannot be sent (nor stored, so such rows were
+    rejected by the import); they become a string, which never equals a
+    stored value, so the row is reported instead of failing the verification.
+    """
+    if isinstance(value, int) and not isinstance(value, bool) and not _INT64[0] <= value <= _INT64[1]:
+        return f"<integer out of range: {value}>"
+    if isinstance(value, list):
+        return [sendable(v) for v in value]
+    if isinstance(value, dict):
+        return {k: sendable(v) for k, v in value.items()}
+    return value
+
+
+def _diff_map(pairs: list[list[Any]]) -> dict[str, Any]:
+    return {name: normalize(value) for name, value in pairs}
+
+
+# -- comparison (used for reports, and by in-memory graphs in tests) -----------
 
 
 def normalize(value: Any) -> Any:
@@ -131,9 +175,10 @@ def values_equal(expected: Any, actual: Any) -> bool:
     return bool(expected == actual)
 
 
-def diff_properties(expected: Row, actual: Row | None) -> dict[str, list[Any]]:
+def diff_properties(expected: Row, actual: Row | None) -> dict[str, Any]:
+    """Expected properties whose value differs in ``actual``, mapped to the actual value."""
     actual = actual or {}
-    return {k: [v, actual.get(k)] for k, v in expected.items() if not values_equal(v, actual.get(k))}
+    return {k: actual.get(k) for k, v in expected.items() if not values_equal(v, actual.get(k))}
 
 
 def _hashable(value: Any) -> Any:
@@ -177,10 +222,15 @@ class VerifyReport:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self._file: IO[str] | None = None
+        self._lock = threading.Lock()
         if path is not None and path.exists():
             path.unlink()
 
     def write(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            self._write(record)
+
+    def _write(self, record: dict[str, Any]) -> None:
         if self.path is None:
             return
         if self._file is None:
@@ -218,26 +268,49 @@ class Verifier:
         batch_size: int | None = None,
         retry_attempts: int = 5,
         retry_delay: float = 1.0,
+        workers: int = 1,
     ) -> None:
         self.planner = Planner(config, registry, batch_size, retry_attempts, retry_delay)
         self.graph = graph
         self.report = report or VerifyReport(None)
+        self.workers = workers
+        self.executor = Executor(1)
         self.stats: dict[str, VerifyStats] = {}
+        self._issues: dict[str, _Issues] = {}
 
     def run(self, phases: Collection[Phase] = PHASES) -> dict[str, VerifyStats]:
-        for group in self.planner.plan(phases):
-            issues: dict[str, _Issues] = {t.name: _Issues() for t in group.tasks}
+        """Verification only reads, so every group and spec may run in parallel."""
+        groups = self.planner.plan(phases)
+        for group in groups:
             for task in group.tasks:
                 self.stats[task.name] = VerifyStats(task.name)
-            for page, _, _ in self.planner.pages(group):
-                for task in group.tasks:
-                    self._check(task, page, issues[task.name])
-            for task in group.tasks:
-                self._finish(task, issues[task.name])
+                self._issues[task.name] = _Issues()
+        self.executor = Executor(self.workers)
+        try:
+            self.executor.run_lanes([[g] for g in groups], self._run_group)
+        finally:
+            self.executor.close()
         return self.stats
 
-    def _check(self, task: Task, page: list[Row], issues: _Issues) -> None:
+    def _run_group(self, group: Group) -> None:
+        task_lanes = [[t] for t in group.tasks]
+        for page, _, _ in self.planner.pages(group, prefetch=self.executor.parallel):
+            self.executor.check()
+            self.executor.run_tasks(task_lanes, functools.partial(self._check, page=page))
+        for task in group.tasks:
+            self._finish(task, self._issues[task.name])
+
+    def _fetch(self, fn: Callable[[], dict[int, Problem]], description: str) -> dict[int, Problem]:
+        def guarded() -> dict[int, Problem]:
+            with self.executor.slot():
+                return fn()
+
+        result: dict[int, Problem] = self.planner.retry(guarded, description)
+        return result
+
+    def _check(self, task: Task, page: list[Row]) -> None:
         stats = self.stats[task.name]
+        issues = self._issues[task.name]
         rows = prepare(task, page, quiet=True).rows
         spec = task.spec
         if isinstance(spec, NodeSpec) and spec.map_create_mode == "create":
@@ -247,52 +320,55 @@ class Verifier:
         if not rows:
             return
         if isinstance(spec, NodeSpec):
-            found = self.planner.retry(lambda: self.graph.fetch_nodes(spec, rows), f"{task.name} verify")
-            for row, f in zip(rows, found, strict=True):
+            problems = self._fetch(lambda: self.graph.check_nodes(spec, rows), f"{task.name} verify")
+            for i, row in enumerate(rows):
                 key = tuple(_hashable(row[k]) for k in spec.key_properties)
-                issues.set(key, self._node_issue(task.name, key, row, f))
+                issues.set(key, self._node_issue(task.name, key, row, problems.get(i)))
         else:
             assert isinstance(spec, RelationSpec)
-            found = self.planner.retry(
-                lambda: self.graph.fetch_relationships(spec, rows), f"{task.name} verify"
+            compare = spec.map_create_mode == "merge"
+            problems = self._fetch(
+                lambda: self.graph.check_relationships(spec, rows, compare), f"{task.name} verify"
             )
-            for row, f in zip(rows, found, strict=True):
+            for i, row in enumerate(rows):
                 key = (
                     tuple(_hashable(row[k]) for k in spec.start_key),
                     tuple(_hashable(row[k]) for k in spec.end_key),
                 )
-                issues.set(key, self._relationship_issue(task.name, spec, key, row, f))
+                issues.set(key, self._relationship_issue(task.name, spec, key, row, problems.get(i)))
 
     @staticmethod
     def _issue(task: str, kind: str, key: Key, row: Row, **extra: Any) -> dict[str, Any]:
         return {"task": task, "kind": kind, "key": list(key), "expected": row, **extra}
 
-    def _node_issue(self, task: str, key: Key, row: Row, found: Found) -> dict[str, Any] | None:
-        if found.matches == 0:
+    def _mismatch(self, task: str, key: Key, row: Row, problem: Problem) -> dict[str, Any]:
+        diff = {name: [row.get(name), actual] for name, actual in problem.diff.items()}
+        return self._issue(task, "mismatched", key, row, diff=diff)
+
+    def _node_issue(self, task: str, key: Key, row: Row, problem: Problem | None) -> dict[str, Any] | None:
+        if problem is None:
+            return None
+        if problem.matches == 0:
             return self._issue(task, "missing", key, row)
-        if found.matches > 1:
-            return self._issue(task, "duplicated", key, row, matches=found.matches)
-        diff = diff_properties(row, found.props)
-        if diff:
-            return self._issue(task, "mismatched", key, row, actual=found.props, diff=diff)
-        return None
+        if problem.matches > 1:
+            return self._issue(task, "duplicated", key, row, matches=problem.matches)
+        return self._mismatch(task, key, row, problem) if problem.diff else None
 
     def _relationship_issue(
-        self, task: str, spec: RelationSpec, key: Key, row: Row, found: Found
+        self, task: str, spec: RelationSpec, key: Key, row: Row, problem: Problem | None
     ) -> dict[str, Any] | None:
-        if not found.has_start or not found.has_end:
-            sides = [s for s, ok in (("start", found.has_start), ("end", found.has_end)) if not ok]
+        if problem is None:
+            return None
+        if not problem.has_start or not problem.has_end:
+            sides = [s for s, ok in (("start", problem.has_start), ("end", problem.has_end)) if not ok]
             return self._issue(task, "unmatched", key, row, missing_nodes=sides)
-        if found.matches == 0:
+        if problem.matches == 0:
             return self._issue(task, "missing", key, row)
         if spec.map_create_mode == "create":
             return None
-        if found.matches > 1:
-            return self._issue(task, "duplicated", key, row, matches=found.matches)
-        diff = diff_properties(row, found.props)
-        if diff:
-            return self._issue(task, "mismatched", key, row, actual=found.props, diff=diff)
-        return None
+        if problem.matches > 1:
+            return self._issue(task, "duplicated", key, row, matches=problem.matches)
+        return self._mismatch(task, key, row, problem) if problem.diff else None
 
     def _finish(self, task: Task, issues: _Issues) -> None:
         stats = self.stats[task.name]

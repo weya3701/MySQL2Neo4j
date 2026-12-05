@@ -104,7 +104,7 @@ def test_resume_skips_finished_groups_and_continues_from_cursor(registry, sink, 
     stats = _importer(config, registry, sink, checkpoint=resumed, batch_size=10).run()
     s = {name.split(" ")[0]: v for name, v in stats.items()}
     assert s["nodes[0]"].rows_read == 2  # ids 5 and 6
-    assert "relations[0]" not in s
+    assert s["relations[0]"].resumed_done and s["relations[0]"].rows_read == 0
     assert resumed.get("nodes[0]") == {"cursor": 6, "done": True}
 
 
@@ -165,3 +165,73 @@ def test_non_row_errors_are_not_isolated(registry, sink):
     with pytest.raises(RuntimeError):
         _importer(_bad_value_config(), registry, sink).run()
     assert sink.calls == 1
+
+
+def _two_sources_same_label(schema_mode="index"):
+    """Two groups (different conditions) writing the same label, plus one other label."""
+    node = {"model_name": "DemoUser", "formatter_conf": {"attrs": {"idcode": "編碼", "age": "年齡"}}}
+    return parse_config(
+        {
+            "schema_mode": schema_mode,
+            "nodes": [
+                {
+                    **node,
+                    "merge_keys": ["甲", "編碼"],
+                    "model_conditions": [{"attr": "age", "operation": "lt", "value": 35}],
+                },
+                {
+                    **node,
+                    "merge_keys": ["甲", "編碼"],
+                    "model_conditions": [{"attr": "age", "operation": "gte", "value": 35}],
+                },
+                {**node, "merge_keys": ["乙", "編碼"]},
+            ],
+        }
+    )
+
+
+def test_parallel_import_gives_the_same_result(registry, sink, sqlite_env):
+    config = load_config(ROOT / "yaml" / "demo.yaml")
+    sequential = _importer(config, registry, sink, batch_size=2).run()
+
+    parallel_sink = type(sink)()
+    parallel_sink.delay = 0.02
+    parallel = _importer(config, registry, parallel_sink, batch_size=2, workers=4).run()
+    assert [s.summary() for s in parallel.values()] == [s.summary() for s in sequential.values()]
+    assert parallel_sink.nodes == sink.nodes and parallel_sink.rels == sink.rels
+    # Both node specs of a page are written at the same time...
+    assert parallel_sink.max_active == 2
+    # ...and every relationship after every node.
+    kinds = [e[0] for e in parallel_sink.events]
+    assert kinds == sorted(kinds, key=["nodes", "relations"].index)
+
+
+def test_merges_into_the_same_label_are_serialized(registry, sink):
+    sink.delay = 0.02
+    _importer(_two_sources_same_label(), registry, sink, workers=4).run()
+    assert sink.max_by_label["甲"] == 1
+    assert sink.max_active == 2  # 甲 and 乙 still overlap
+    assert set(sink.nodes["甲"]) == {("C001",), ("C002",), ("C003",), ("C004",)}
+
+
+def test_unique_constraints_allow_parallel_merges(registry, sink):
+    sink.delay = 0.02
+    _importer(_two_sources_same_label("constraint"), registry, sink, workers=4).run()
+    assert sink.max_by_label["甲"] == 2
+
+
+def test_parallel_error_is_raised_with_its_type(registry, sink, tmp_path):
+    sink.bad_values = {"美麗", "無名"}
+    rejects = RejectLog(tmp_path / "r.jsonl", max_rejects=0)
+    with pytest.raises(RejectLimitExceeded):
+        _importer(_bad_value_config(), registry, sink, rejects=rejects, workers=4).run()
+
+
+def test_parallel_checkpoint_and_prefetch(registry, sink, tmp_path):
+    config = load_config(ROOT / "yaml" / "demo.yaml")
+    cp = Checkpoint.open(tmp_path / "cp.json", "h", resume=False)
+    _importer(config, registry, sink, checkpoint=cp, batch_size=4, workers=3).run()
+    assert cp.get("nodes[0]") == {"cursor": 6, "done": True}
+    assert cp.get("relations[0]") == {"cursor": 6, "done": True}
+    # Prefetching reads ahead but issues no extra query: 2 groups x 2 pages.
+    assert registry.selects == 4

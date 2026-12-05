@@ -55,6 +55,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     parser.add_argument("--env-file", type=Path, default=Path(".env"), help="dotenv file (default: .env)")
     parser.add_argument("--retries", type=int, default=5, help="attempts for transient errors (default: 5)")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="parallel workers (default: 1, sequential); specs writing the same label "
+        "or relationship type still run one after another",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -69,9 +76,10 @@ def setup_logging(log_file: Path, level: str) -> None:
     logging.getLogger("neo4j").setLevel(logging.WARNING)
 
 
-def _registry(config: ImportConfig) -> SourceRegistry:
+def _registry(config: ImportConfig, workers: int) -> SourceRegistry:
     names = dict.fromkeys(spec.env for spec in [*config.nodes, *config.relations])
-    return SourceRegistry({name: load_sql_env(name) for name in names})
+    envs = {name: load_sql_env(name) for name in names}
+    return SourceRegistry(envs, pool_size=max(2, workers))
 
 
 def _connect_neo4j() -> tuple[Any, str | None]:
@@ -93,6 +101,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.batch_size is not None and args.batch_size <= 0:
         parser.error("--batch-size must be positive")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
     if args.max_rejects is not None and args.max_rejects < 0:
         parser.error("--max-rejects must not be negative")
     if args.verify and (args.dry_run or args.verify_only):
@@ -113,7 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     import_problems = verify_problems = 0
     try:
         config = load_config(args.config)
-        registry = _registry(config)
+        registry = _registry(config, args.workers)
         database: str | None = None
         if not args.dry_run:
             driver, database = _connect_neo4j()
@@ -133,6 +143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rejects,
                 batch_size=args.batch_size,
                 retry_attempts=args.retries,
+                workers=args.workers,
             )
             logger.info(
                 "Import started: file=%s phases=%s dry_run=%s", args.config, ",".join(phases), args.dry_run
@@ -158,6 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report,
                 batch_size=args.batch_size,
                 retry_attempts=args.retries,
+                workers=args.workers,
             )
             logger.info("Verification started: file=%s phases=%s", args.config, ",".join(phases))
             results = verifier.run(phases)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import IO, Any
 
@@ -55,10 +56,15 @@ class RejectLog:
         self.max_rejects = max_rejects
         self.count = 0
         self._file: IO[str] | None = None
+        self._lock = threading.Lock()
         if path is not None and not append and path.exists():
             path.unlink()
 
     def write(self, task: str, row: dict[str, Any], exc: BaseException) -> None:
+        with self._lock:
+            self._write(task, row, exc)
+
+    def _write(self, task: str, row: dict[str, Any], exc: BaseException) -> None:
         code, message = describe_error(exc)
         self.count += 1
         logger.warning("%s: row rejected (%s): %s", task, code, message)

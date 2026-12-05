@@ -5,7 +5,14 @@ from neo4j.time import Date, DateTime, Duration
 
 from neo4jmodels.config import load_config, parse_config
 from neo4jmodels.pipeline import Importer
-from neo4jmodels.verify import Verifier, VerifyReport, diff_properties, normalize, values_equal
+from neo4jmodels.verify import (
+    Verifier,
+    VerifyReport,
+    diff_properties,
+    normalize,
+    sendable,
+    values_equal,
+)
 from tests.conftest import FakeGraph
 from tests.test_config import ROOT
 
@@ -21,7 +28,7 @@ def test_normalize_and_compare_neo4j_values():
     assert values_equal([1, DateTime(2024, 1, 1)], [1, dt.datetime(2024, 1, 1)])
     assert not values_equal([1, 2], [1])
     assert values_equal(None, None) and not values_equal(None, 0)
-    assert diff_properties({"a": 1, "b": None, "c": 2}, {"a": 1, "c": 3}) == {"c": [2, 3]}
+    assert diff_properties({"a": 1, "b": None, "c": 2}, {"a": 1, "c": 3}) == {"c": 3}
 
 
 def _demo(registry, sink, batch_size=100):
@@ -85,3 +92,20 @@ def test_create_mode_nodes_only_report_the_total(registry, sink):
     stats = _verify(config, registry, sink)
     s = stats["nodes[0]"]
     assert s.checked == 0 and s.problems == 0 and "create mode" in s.note
+
+
+def test_parallel_verification_finds_the_same_differences(registry, sink):
+    config = _demo(registry, sink)
+    del sink.nodes["客戶"][("李美麗",)]
+    sequential = _verify(config, registry, sink)
+    report = VerifyReport(None)
+    parallel = Verifier(config, registry, FakeGraph(sink), report, retry_delay=0, workers=4).run()
+    assert [s.summary() for s in parallel.values()] == [s.summary() for s in sequential.values()]
+
+
+def test_sendable_replaces_integers_beyond_64_bits():
+    assert sendable({"a": [2**70, 1], "b": True, "c": -(2**63)}) == {
+        "a": [f"<integer out of range: {2**70}>", 1],
+        "b": True,
+        "c": -(2**63),
+    }

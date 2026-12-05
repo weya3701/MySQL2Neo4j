@@ -8,6 +8,10 @@ one query per page.
 When Neo4j refuses a batch because of the values in some rows, the batch is
 split in halves until the bad rows are isolated: the good rows are written
 and the bad ones are recorded in the reject log.
+
+With ``workers > 1`` the groups of a phase, and the specs of a page, run in
+parallel, except those writing the same target (see :func:`write_targets`),
+and the next page is read while the current one is written.
 """
 
 from __future__ import annotations
@@ -15,10 +19,12 @@ from __future__ import annotations
 import functools
 import logging
 from collections.abc import Callable, Collection, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from neo4jmodels.checkpoint import Checkpoint
+from neo4jmodels.concurrency import Executor, partition
 from neo4jmodels.config import ImportConfig, NodeSpec, RelationSpec, SourceSpec
 from neo4jmodels.errors import ConfigError
 from neo4jmodels.formatter import Formatter, build_formatter
@@ -52,6 +58,7 @@ class SpecStats:
     written: int = 0
     unmatched: int = 0
     rejected: int = 0
+    resumed_done: bool = False
 
     @property
     def problems(self) -> int:
@@ -67,6 +74,8 @@ class SpecStats:
             text += f" unmatched={self.unmatched}"
         if self.rejected:
             text += f" rejected={self.rejected}"
+        if self.resumed_done:
+            text += " (already done in an earlier run)"
         return text
 
 
@@ -188,18 +197,64 @@ class Planner:
             fn, description=description, attempts=self.retry_attempts, base_delay=self.retry_delay
         )
 
-    def pages(self, group: Group, cursor: Any = None) -> Iterator[tuple[list[Row], Any, bool]]:
-        """Yield ``(page, next_cursor, is_last)`` for a group, starting after ``cursor``."""
+    def pages(
+        self, group: Group, cursor: Any = None, prefetch: bool = False
+    ) -> Iterator[tuple[list[Row], Any, bool]]:
+        """Yield ``(page, next_cursor, is_last)`` for a group, starting after ``cursor``.
+
+        With ``prefetch`` the next page is read in the background while the
+        caller processes the current one.
+        """
         reader = self.reader(group)
         mode = "keyset" if reader.keyset else "offset"
         names = ", ".join(t.name for t in group.tasks)
         logger.info("%s: reading %s (%s pagination) for %s", group.id, group.model_name, mode, names)
-        while True:
-            page, cursor = self.retry(functools.partial(reader.fetch, cursor), f"{group.id} read")
-            last = len(page) < self.batch_size
-            yield page, cursor, last
-            if last:
-                return
+
+        def fetch(after: Any) -> tuple[list[Row], Any]:
+            result: tuple[list[Row], Any] = self.retry(
+                functools.partial(reader.fetch, after), f"{group.id} read"
+            )
+            return result
+
+        if not prefetch:
+            while True:
+                page, cursor = fetch(cursor)
+                last = len(page) < self.batch_size
+                yield page, cursor, last
+                if last:
+                    return
+
+        with ThreadPoolExecutor(1, thread_name_prefix="m2n-prefetch") as pool:
+            pending = pool.submit(fetch, cursor)
+            while True:
+                page, cursor = pending.result()
+                last = len(page) < self.batch_size
+                if not last:
+                    pending = pool.submit(fetch, cursor)
+                try:
+                    yield page, cursor, last
+                except GeneratorExit:
+                    pending.cancel()
+                    raise
+                if last:
+                    return
+
+
+def write_targets(task: Task, schema_mode: str) -> set[tuple[str, str]]:
+    """What a spec writes that another spec must not write at the same time.
+
+    Concurrent ``MERGE`` of the same label and key can create duplicate nodes
+    unless a unique constraint exists (``schema_mode: constraint``), so merged
+    nodes are serialized per label. Merged relationships are serialized per
+    type. ``CREATE`` never conflicts.
+    """
+    spec = task.spec
+    if spec.map_create_mode == "create":
+        return set()
+    if isinstance(spec, NodeSpec):
+        return set() if schema_mode == "constraint" else {("node", spec.label)}
+    assert isinstance(spec, RelationSpec)
+    return {("relationship", spec.relation_name)}
 
 
 def task_name(phase: Phase, index: int, spec: SourceSpec) -> str:
@@ -228,34 +283,63 @@ class Importer:
         batch_size: int | None = None,
         retry_attempts: int = 5,
         retry_delay: float = 1.0,
+        workers: int = 1,
     ) -> None:
         self.config = config
         self.planner = Planner(config, registry, batch_size, retry_attempts, retry_delay)
         self.sink = sink
         self.checkpoint = checkpoint or Checkpoint(None, "")
         self.rejects = rejects or RejectLog(None)
+        self.workers = workers
+        self.executor = Executor(1)
         self.stats: dict[str, SpecStats] = {}
+
+    def _targets(self, task: Task) -> set[tuple[str, str]]:
+        return write_targets(task, self.config.schema_mode)
 
     def run(self, phases: Collection[Phase] = PHASES) -> dict[str, SpecStats]:
         groups = self.planner.plan(phases)
+        for group in groups:
+            for task in group.tasks:
+                self.stats[task.name] = SpecStats(task.name)
         if groups:
             self.sink.ensure_schema(self.planner.schema_targets(), self.config.schema_mode)
-        for group in groups:
-            self._run_group(group)
+        self.executor = Executor(self.workers)
+        try:
+            for phase in PHASES:
+                lanes = partition(
+                    [g for g in groups if g.phase == phase],
+                    lambda g: {t for task in g.tasks for t in self._targets(task)},
+                )
+                if self.executor.parallel and lanes:
+                    logger.info(
+                        "%s: %d group(s) in %d parallel lane(s), %d worker(s)",
+                        phase,
+                        sum(len(lane) for lane in lanes),
+                        len(lanes),
+                        self.workers,
+                    )
+                self.executor.run_lanes(lanes, self._run_group)
+        finally:
+            self.executor.close()
         return self.stats
 
     def _run_group(self, group: Group) -> None:
         state = self.checkpoint.get(group.id)
         if state.get("done"):
             logger.info("%s: already done (checkpoint), skipping", group.id)
-            return
-        for page, cursor, last in self.planner.pages(group, state.get("cursor")):
             for task in group.tasks:
-                self._process(task, page)
+                self.stats[task.name].resumed_done = True
+            return
+        task_lanes = partition(group.tasks, self._targets)
+        pages = self.planner.pages(group, state.get("cursor"), prefetch=self.executor.parallel)
+        for page, cursor, last in pages:
+            self.executor.check()
+            self.executor.run_tasks(task_lanes, functools.partial(self._process, page=page))
             self.checkpoint.update(group.id, cursor=cursor, done=last)
 
     def _process(self, task: Task, page: list[Row]) -> None:
-        stats = self.stats.setdefault(task.name, SpecStats(task.name))
+        stats = self.stats[task.name]
         prepared = prepare(task, page)
         stats.rows_read += len(page)
         stats.rows_filtered += prepared.filtered
@@ -303,7 +387,7 @@ class Importer:
         self, task: Task, rows: list[Row], write: Callable[[list[Row]], int], iso: _Isolation
     ) -> None:
         try:
-            written = self.planner.retry(lambda: write(rows), f"{task.name} write")
+            written = self.planner.retry(lambda: self._guarded(write, rows), f"{task.name} write")
         except Exception as exc:
             if not is_row_error(exc):
                 raise
@@ -321,6 +405,10 @@ class Importer:
             return
         iso.written += written
         iso.ok_calls += 1
+
+    def _guarded(self, write: Callable[[list[Row]], int], rows: list[Row]) -> int:
+        with self.executor.slot():
+            return write(rows)
 
     @staticmethod
     def _systemic(task: Task, iso: _Isolation) -> SystemicWriteError:

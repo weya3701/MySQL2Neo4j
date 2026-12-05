@@ -16,6 +16,7 @@
 * **可靠性**：只對暫時性錯誤（斷線、deadlock、Neo4j 暫時無法服務）做指數退避重試；中斷後可以用 `--resume` 從 checkpoint 接續。
 * **壞資料隔離**：Neo4j 拒收某些資料列時，只把那幾筆挑出來記錄，同一批的其他資料照常寫入。
 * **匯入後核對**：可以重新讀取來源，逐筆比對 Neo4j 中的節點與關聯，找出遺漏、屬性不一致或重複的資料。
+* **平行處理**：`--workers N` 讓不同資料來源、不同目標的工作同時進行，並在寫入時預先讀取下一頁；會互相衝突的寫入仍依序執行。
 * **多資料來源**：YAML 的 `env` 可以指定不同的 MySQL 連線設定。
 * **安全性**：密碼會自動做 URL 編碼，不會出現在日誌中；Cypher 識別字一律以反引號跳脫。
 
@@ -111,6 +112,7 @@ mysql2neo4j yaml/demo.yaml --batch-size 2000
 mysql2neo4j yaml/demo.yaml --resume            # 從上次中斷的位置繼續
 mysql2neo4j yaml/demo.yaml --verify            # 匯入後逐筆核對
 mysql2neo4j yaml/demo.yaml --verify-only       # 不匯入，只核對目前的圖
+mysql2neo4j yaml/demo.yaml --workers 4         # 平行處理
 ```
 
 | 選項 | 說明 |
@@ -122,6 +124,7 @@ mysql2neo4j yaml/demo.yaml --verify-only       # 不匯入，只核對目前的�
 | `--verify` | 匯入完成後，核對圖資料與來源是否一致 |
 | `--verify-only` | 不匯入，只做核對 |
 | `--max-rejects N` | 被拒收的資料列超過 N 筆就停止匯入，預設不限制 |
+| `--workers N` | 平行處理的工作數，預設為 1（完全依序執行） |
 | `--log-dir DIR` | 日誌與 checkpoint 存放的資料夾，預設為 `logs/`（不存在時會自動建立） |
 | `--log-level` | `DEBUG`、`INFO`、`WARNING`、`ERROR` |
 | `--env-file FILE` | dotenv 檔案，預設為 `.env` |
@@ -138,6 +141,28 @@ mysql2neo4j yaml/demo.yaml --verify-only       # 不匯入，只核對目前的�
 | `2` | 設定或環境變數有錯誤 |
 | `3` | 執行完成，但有資料沒有進入圖中：有資料列被拒收、有關聯找不到起訖節點，或核對發現差異 |
 
+### 平行處理
+
+`--workers N` 開啟平行處理，匯入與核對都適用：
+
+* **節點與關聯的先後順序不變**：所有節點寫完後才開始寫關聯，平行只發生在同一個階段之內。
+* **不同資料來源的群組同時處理**，同一頁資料的多個設定也會同時寫入。
+* **讀寫重疊**：寫入目前這一頁時，會在背景先讀取下一頁。
+* **最多 N 個 Neo4j 交易同時執行**；MySQL 連線池也會依 N 調整大小。
+* **避免重複資料**：沒有唯一性約束時，兩個交易同時 MERGE 同一個 Label＋鍵值，可能各自建立一個節點。因此程式會自動把寫入同一個 Label 的工作排在同一條執行線上依序執行；merge 模式的關聯則依關聯類型依序執行。
+  * 使用 `schema_mode: constraint` 時有唯一性約束保護，同一個 Label 也可以平行寫入。
+  * `map_create_mode: create` 不會互相衝突。
+* **出錯時**：任一工作失敗，其他工作會在處理完目前這一頁後停止，checkpoint 仍維持一致，可以用 `--resume` 接續。
+
+效果取決於設定的結構：設定讀取的資料來源越多、寫入的目標越分散，加速越明顯。在一台 4 核心、同時執行 MySQL 與 Neo4j 的機器上，以 6 萬筆資料實測 `--workers 4`：
+
+| 設定 | 匯入 | 核對 |
+| --- | --- | --- |
+| `yaml/demo.yaml`（1 個來源群組） | 8.1 秒 → 6.3 秒 | 7.1 秒 → 5.2 秒 |
+| 4 個不同條件的來源群組 | 3.0 秒 → 1.8 秒 | 3.0 秒 → 2.2 秒 |
+
+Python 的執行緒無法平行執行 CPU 密集的運算。這套工具的大部分時間花在等待資料庫，所以仍有效果；但 worker 數超過資料庫伺服器能同時處理的量時，就不會再變快。
+
 ### 壞資料隔離
 
 有些值 Neo4j 無法儲存，例如含有 null 的清單、型別混雜的清單、超過 64 位元的整數，或違反唯一性約束的資料。以前只要一筆有問題，整頁都會失敗；現在程式會把該批資料對半切開重試，直到找出有問題的那幾筆，其餘資料照常寫入。
@@ -151,7 +176,7 @@ mysql2neo4j yaml/demo.yaml --verify-only       # 不匯入，只核對目前的�
 
 ### 匯入後核對
 
-`--verify`（或 `--verify-only`）會用與匯入完全相同的方式重新讀取來源（相同的 formatter、`df_action_map` 與鍵值篩選），再到 Neo4j 逐筆查詢比對：
+`--verify`（或 `--verify-only`）會用與匯入完全相同的方式重新讀取來源（相同的 formatter、`df_action_map` 與鍵值篩選），再把每一頁連同預期值送到 Neo4j 逐筆比對。比對在資料庫端進行，只回傳有問題的資料列，因此傳輸量很小：
 
 | 項目 | 意義 |
 | --- | --- |
@@ -183,6 +208,7 @@ mysql2neo4j yaml/demo.yaml --verify-only       # 不匯入，只核對目前的�
 │   ├── pipeline.py    # 執行流程：分組、先節點後關聯、統計
 │   ├── rejects.py     # 壞資料判斷與記錄
 │   ├── verify.py      # 匯入後核對
+│   ├── concurrency.py # 平行處理：執行線分組、交易數上限
 │   ├── retry.py       # 暫時性錯誤重試
 │   └── checkpoint.py  # 斷點續跑
 ├── examples/          # 範例 SQLAlchemy 模型、formatter、示範資料
