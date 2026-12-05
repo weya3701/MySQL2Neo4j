@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import operator
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -50,6 +52,21 @@ class Condition(_Strict):
             raise ValueError("value_type DateTime needs a number of days as value")
         return self
 
+    def matches(self, row: Mapping[str, Any]) -> bool:
+        """Evaluate the condition on a source row in Python (used by ``delete_when``)."""
+        actual = row.get(self.attr)
+        expected = self.resolved_value()
+        if self.operation == "in":
+            return actual in expected
+        if actual is None or expected is None:
+            return _COMPARE[self.operation] in (operator.eq, operator.ne) and bool(
+                _COMPARE[self.operation](actual, expected)
+            )
+        try:
+            return bool(_COMPARE[self.operation](actual, expected))
+        except TypeError:
+            return False
+
     def resolved_value(self, today: dt.date | None = None) -> Any:
         if self.value_type == "DateTime":
             day = (today or dt.date.today()) - dt.timedelta(days=self.value)
@@ -60,6 +77,29 @@ class Condition(_Strict):
         if isinstance(self.value, list):
             return [convert(v) for v in self.value]
         return convert(self.value)
+
+
+_COMPARE: dict[str, Callable[[Any, Any], Any]] = {
+    "eq": operator.eq,
+    "ne": operator.ne,
+    "lt": operator.lt,
+    "gt": operator.gt,
+    "lte": operator.le,
+    "gte": operator.ge,
+}
+
+
+class Incremental(_Strict):
+    """Read only the rows changed since the last run.
+
+    ``column`` is an attribute that grows when a row changes (an update
+    timestamp, or a version number). ``lookback`` widens each window
+    backwards (seconds for date/time columns, units for numbers) to catch
+    rows committed late with an earlier value.
+    """
+
+    column: str
+    lookback: float = Field(default=0, ge=0)
 
 
 class FormatterConf(_Strict):
@@ -99,11 +139,27 @@ class SourceSpec(_Strict):
     mode: Literal["and", "or"] = "and"
     model_conditions: list[Condition] = []
     map_create_mode: Literal["merge", "create"] = "merge"
+    incremental: Incremental | None = None
+    #: A source row matching all these conditions is deleted from the graph.
+    delete_when: list[Condition] = []
+    #: This config owns the label/type: ``--sync-deletes`` removes what the source no longer has.
+    hard_deletes: bool = False
 
-    def source_key(self) -> tuple[str, str, str, str]:
+    @model_validator(mode="after")
+    def _check_sync(self) -> SourceSpec:
+        if self.map_create_mode == "create":
+            for name in ("incremental", "delete_when", "hard_deletes"):
+                if getattr(self, name):
+                    raise ValueError(
+                        f"{name} needs map_create_mode: merge (created items have no key to update or delete)"
+                    )
+        return self
+
+    def source_key(self) -> tuple[str, ...]:
         """Specs with the same key read the same rows and share one query."""
         conds = json.dumps([c.model_dump(mode="json") for c in self.model_conditions], sort_keys=True)
-        return (self.env, self.model_name, self.mode, conds)
+        inc = json.dumps(self.incremental.model_dump() if self.incremental else None, sort_keys=True)
+        return (self.env, self.model_name, self.mode, conds, inc)
 
 
 class NodeSpec(SourceSpec):
@@ -170,6 +226,31 @@ class ImportConfig(_Strict):
     schema_mode: Literal["index", "constraint", "none"] = "index"
     nodes: list[NodeSpec] = []
     relations: list[RelationSpec] = []
+
+    @model_validator(mode="after")
+    def _check_hard_deletes(self) -> ImportConfig:
+        """Every spec writing a label/type swept by ``hard_deletes`` must take part in the sweep,
+        with the same key: the sweep deletes what none of them read."""
+        targets: dict[Any, list[tuple[str, SourceSpec, Any]]] = {}
+        for i, node in enumerate(self.nodes):
+            targets.setdefault(("label", node.label), []).append(
+                (f"nodes[{i}]", node, tuple(node.key_properties))
+            )
+        for i, rel in enumerate(self.relations):
+            targets.setdefault(("type", rel.relation_name), []).append(
+                (f"relations[{i}]", rel, (tuple(rel.start_node_key), tuple(rel.end_node_key)))
+            )
+        for (kind, name), specs in targets.items():
+            if not any(spec.hard_deletes for _, spec, _ in specs):
+                continue
+            where = ", ".join(loc for loc, _, _ in specs)
+            if not all(spec.hard_deletes for _, spec, _ in specs):
+                raise ValueError(
+                    f"{kind} {name!r} ({where}): set hard_deletes on all specs writing it or none"
+                )
+            if len({key for _, _, key in specs}) > 1:
+                raise ValueError(f"{kind} {name!r} ({where}): hard_deletes needs the same key in every spec")
+        return self
 
 
 def _format_errors(exc: ValidationError) -> str:

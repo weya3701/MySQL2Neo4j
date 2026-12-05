@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from examples.sql_models import Base, DemoUser
 from neo4jmodels.config import NodeSpec, RelationSpec
 from neo4jmodels.env import SQLEnv
+from neo4jmodels.sink import NodeTarget, RelTarget
 from neo4jmodels.source import SourceRegistry
 from neo4jmodels.verify import Problem, diff_properties
 
@@ -83,6 +84,8 @@ class FakeSink:
         self.schema: list[tuple[str, tuple[str, ...]]] = []
         self.nodes: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
         self.rels: dict[str, dict[tuple[Any, Any], dict[str, Any]]] = {}
+        self.rel_ends: dict[str, tuple[str, str]] = {}
+        self.deleted: list[tuple[str, Any]] = []
         self.fail_next: list[Exception] = []
         self.bad_values: set[Any] = set()
         self.calls = 0
@@ -155,6 +158,7 @@ class FakeSink:
         start = self.nodes.get(spec.start_node_key[0], {})
         end = self.nodes.get(spec.end_node_key[0], {})
         store = self.rels.setdefault(spec.relation_name, {})
+        self.rel_ends[spec.relation_name] = (spec.start_node_key[0], spec.end_node_key[0])
         matched = 0
         for r in rows:
             s, e = tuple(r[k] for k in spec.start_key), tuple(r[k] for k in spec.end_key)
@@ -162,6 +166,34 @@ class FakeSink:
                 matched += 1
                 store.setdefault((s, e), {}).update(r)
         return matched
+
+    def delete_nodes(self, target: NodeTarget, keys: list[list[Any]]) -> int:
+        """``DETACH DELETE``: the node's relationships go too."""
+        with self._lock:
+            self._check([{str(i): v for i, v in enumerate(k)} for k in keys])
+            store = self.nodes.get(target.label, {})
+            deleted = 0
+            for key in map(tuple, keys):
+                if store.pop(key, None) is not None:
+                    deleted += 1
+                    self.deleted.append((target.label, key))
+                    for rel_type, (start, end) in self.rel_ends.items():
+                        rels = self.rels.get(rel_type, {})
+                        for s, e in list(rels):
+                            if (start == target.label and s == key) or (end == target.label and e == key):
+                                del rels[(s, e)]
+            return deleted
+
+    def delete_relationships(self, target: RelTarget, pairs: list[tuple[list[Any], list[Any]]]) -> int:
+        with self._lock:
+            self._check([{"s": s, "e": e} for s, e in pairs])
+            store = self.rels.get(target.rel_type, {})
+            deleted = 0
+            for s, e in pairs:
+                if store.pop((tuple(s), tuple(e)), None) is not None:
+                    deleted += 1
+                    self.deleted.append((target.rel_type, (tuple(s), tuple(e))))
+            return deleted
 
     def close(self) -> None:
         self.closed = True
@@ -205,6 +237,12 @@ class FakeGraph:
 
     def count_relationships(self, rel_type: str) -> int:
         return len(self.sink.rels.get(rel_type, {}))
+
+    def node_keys(self, target: NodeTarget) -> list[list[Any]]:
+        return [list(k) for k in self.sink.nodes.get(target.label, {})]
+
+    def relationship_keys(self, target: RelTarget) -> list[tuple[list[Any], list[Any]]]:
+        return [(list(s), list(e)) for s, e in self.sink.rels.get(target.rel_type, {})]
 
 
 @pytest.fixture

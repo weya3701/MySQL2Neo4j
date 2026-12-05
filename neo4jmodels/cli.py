@@ -21,6 +21,8 @@ from neo4jmodels.pipeline import PHASES, Importer, Phase
 from neo4jmodels.rejects import RejectLimitExceeded, RejectLog
 from neo4jmodels.sink import DryRunSink, Neo4jSink, Sink
 from neo4jmodels.source import SourceRegistry
+from neo4jmodels.state import WatermarkStore
+from neo4jmodels.sync import DeleteSweeper
 from neo4jmodels.verify import Neo4jGraphReader, Verifier, VerifyReport
 
 logger = logging.getLogger("mysql2neo4j")
@@ -33,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mysql2neo4j",
         description="Import MySQL tables into Neo4j as described by a YAML file.",
-        epilog="Exit codes: 0 success, 1 failed, 2 configuration error, "
+        epilog="Exit codes: 0 success, 1 failed (or a deletion sweep refused), 2 configuration error, "
         "3 finished with rejected/unmatched rows or verification differences.",
     )
     parser.add_argument("config", type=Path, help="YAML import configuration")
@@ -47,10 +49,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--only", choices=PHASES, help="import (or verify) only nodes or only relations")
     parser.add_argument("--resume", action="store_true", help="continue from the last checkpoint")
     parser.add_argument(
+        "--full", action="store_true", help="read every row, ignoring the watermarks of incremental specs"
+    )
+    parser.add_argument(
+        "--sync-deletes",
+        action="store_true",
+        help="after importing, delete from the graph what the source no longer has "
+        "(labels/types of specs with hard_deletes); with --dry-run only report it",
+    )
+    parser.add_argument(
+        "--max-delete-ratio",
+        type=float,
+        default=0.5,
+        help="refuse a sweep that would delete more than this share of a label/type (default: 0.5)",
+    )
+    parser.add_argument(
         "--max-rejects", type=int, help="stop when more rows than this are rejected (default: no limit)"
     )
     parser.add_argument(
         "--log-dir", type=Path, default=Path("logs"), help="folder for logs, checkpoints and reports"
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path("state"),
+        help="folder for the watermarks of incremental sync (default: state)",
     )
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     parser.add_argument("--env-file", type=Path, default=Path(".env"), help="dotenv file (default: .env)")
@@ -107,6 +130,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--max-rejects must not be negative")
     if args.verify and (args.dry_run or args.verify_only):
         parser.error("--verify cannot be combined with --dry-run or --verify-only")
+    if args.verify_only and (args.sync_deletes or args.full):
+        parser.error("--sync-deletes and --full cannot be combined with --verify-only")
+    if not 0 < args.max_delete_ratio <= 1:
+        parser.error("--max-delete-ratio must be greater than 0 and at most 1")
 
     stem = args.config.stem
     setup_logging(args.log_dir / f"{stem}.log", args.log_level)
@@ -120,12 +147,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     driver: Any = None
     rejects: RejectLog | None = None
     report: VerifyReport | None = None
-    import_problems = verify_problems = 0
+    import_problems = verify_problems = sweeps_refused = 0
     try:
         config = load_config(args.config)
         registry = _registry(config, args.workers)
         database: str | None = None
-        if not args.dry_run:
+        if not args.dry_run or args.sync_deletes:
             driver, database = _connect_neo4j()
 
         if importing:
@@ -135,6 +162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rejects_path = None if args.dry_run else args.log_dir / f"{stem}.rejects.jsonl"
             rejects = RejectLog(rejects_path, append=args.resume, max_rejects=args.max_rejects)
             sink: Sink = DryRunSink() if args.dry_run else Neo4jSink(driver, database)
+            watermarks = WatermarkStore(args.state_dir / f"{stem}.sync.json", persist=not args.dry_run)
             importer = Importer(
                 config,
                 registry,
@@ -144,6 +172,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 batch_size=args.batch_size,
                 retry_attempts=args.retries,
                 workers=args.workers,
+                watermarks=watermarks,
+                full=args.full,
             )
             logger.info(
                 "Import started: file=%s phases=%s dry_run=%s", args.config, ",".join(phases), args.dry_run
@@ -158,6 +188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             status = "completed_with_problems" if import_problems else "success"
             log = logger.warning if import_problems else logger.info
             log("Import finished: file=%s status=%s", args.config, status)
+
+        if args.sync_deletes:
+            sweeps_refused = _sync_deletes(args, config, registry, driver, database, phases, sink)
 
         if verifying:
             report_path = args.log_dir / f"{stem}.verify.jsonl"
@@ -197,9 +230,52 @@ def main(argv: Sequence[str] | None = None) -> int:
             if closable is not None:
                 (closable.dispose if isinstance(closable, SourceRegistry) else closable.close)()
 
+    if sweeps_refused:
+        return EXIT_FAILED
     if import_problems or verify_problems:
         return EXIT_PROBLEMS
     return EXIT_OK
+
+
+def _sync_deletes(
+    args: argparse.Namespace,
+    config: ImportConfig,
+    registry: SourceRegistry,
+    driver: Any,
+    database: str | None,
+    phases: tuple[Phase, ...],
+    sink: Sink,
+) -> int:
+    """Run the deletion sweep; return the number of labels/types it refused to sweep."""
+    if not any(spec.hard_deletes for spec in [*config.nodes, *config.relations]):
+        logger.warning("--sync-deletes: no spec has hard_deletes: true; nothing to sweep")
+        return 0
+    log_path = args.log_dir / f"{args.config.stem}.deletes.jsonl"
+    log = VerifyReport(log_path)
+    try:
+        sweeper = DeleteSweeper(
+            config,
+            registry,
+            Neo4jGraphReader(driver, database),
+            sink,
+            log,
+            batch_size=args.batch_size,
+            retry_attempts=args.retries,
+            max_ratio=args.max_delete_ratio,
+            apply=not args.dry_run,
+        )
+        logger.info("Deletion sweep started: file=%s dry_run=%s", args.config, args.dry_run)
+        results = sweeper.run(phases)
+    finally:
+        log.close()
+    for item in results:
+        logger.info("  %s", item.summary())
+    refused = sum(1 for item in results if item.refused)
+    if refused:
+        logger.error("Deletion sweep refused for %d label(s)/type(s); nothing deleted there", refused)
+    elif any(item.stale for item in results):
+        logger.info("Deleted keys are listed in %s", log_path)
+    return refused
 
 
 if __name__ == "__main__":

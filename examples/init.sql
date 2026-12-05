@@ -5,7 +5,11 @@ CREATE TABLE IF NOT EXISTS demo_user (
     age INT,
     id_code VARCHAR(32),
     name VARCHAR(64),
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    -- incremental sync reads rows by updated_at; is_deleted marks soft deletes
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+    INDEX idx_demo_user_updated_at (updated_at)
 ) DEFAULT CHARSET = utf8mb4;
 
 INSERT INTO demo_user (full_name, age, id_code, name) VALUES

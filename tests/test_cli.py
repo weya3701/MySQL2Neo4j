@@ -30,7 +30,7 @@ def test_dry_run_succeeds_and_logs_by_config_stem(workdir):
     assert cli.main(["conf/demo.yaml", "--dry-run", "--batch-size", "2"]) == cli.EXIT_OK
     log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
     assert "status=success" in log
-    assert "relations[0] 客戶-其他資訊: read=6 filtered=0 skipped=2 written=4" in log
+    assert "relations[0] 客戶-其他資訊: read=6 filtered=1 skipped=2 written=3" in log
     assert "must-not-be-logged" not in log
     assert not (workdir / "logs" / "demo.checkpoint.json").exists()
 
@@ -63,3 +63,31 @@ def test_bad_batch_size(workdir):
 def test_invalid_flag_combinations(workdir, flags):
     with pytest.raises(SystemExit):
         cli.main(["conf/demo.yaml", *flags])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--verify-only", "--sync-deletes"],
+        ["--verify-only", "--full"],
+        ["--max-delete-ratio", "0"],
+        ["--max-delete-ratio", "1.5"],
+    ],
+)
+def test_sync_option_errors(workdir, args):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["conf/demo.yaml", *args])
+    assert exc.value.code == 2
+
+
+def test_dry_run_reads_but_does_not_save_watermarks(workdir):
+    text = (workdir / "conf" / "demo.yaml").read_text(encoding="utf-8")
+    text = text.replace(
+        "    merge_keys:\n      - 客戶\n",
+        "    incremental:\n      column: updated_at\n    merge_keys:\n      - 客戶\n",
+    )
+    (workdir / "conf" / "demo.yaml").write_text(text, encoding="utf-8")
+    assert cli.main(["conf/demo.yaml", "--dry-run", "--state-dir", "st"]) == cli.EXIT_OK
+    log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
+    assert "full read (no watermark yet)" in log
+    assert not (workdir / "st").exists()

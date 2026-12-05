@@ -8,7 +8,8 @@ returns only the rows with a problem:
 * ``missing``    – no node / relationship with that key;
 * ``unmatched``  – (relationships) the start or end node does not exist;
 * ``mismatched`` – it exists but a property differs from the source;
-* ``duplicated`` – more than one node / relationship has that key.
+* ``duplicated`` – more than one node / relationship has that key;
+* ``undeleted``  – the row matches ``delete_when`` but is still in the graph.
 
 Counts are of distinct keys. When the same key appears in several source rows,
 only the last one is compared, since that is the one the import wrote last.
@@ -36,6 +37,7 @@ from neo4jmodels import cypher
 from neo4jmodels.concurrency import Executor
 from neo4jmodels.config import ImportConfig, NodeSpec, RelationSpec
 from neo4jmodels.pipeline import PHASES, Group, Phase, Planner, Task, prepare
+from neo4jmodels.sink import NodeTarget, Pair, RelTarget
 from neo4jmodels.source import SourceRegistry
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,17 @@ class GraphReader(Protocol):
     def count_nodes(self, label: str) -> int: ...
 
     def count_relationships(self, rel_type: str) -> int: ...
+
+
+class KeyReader(Protocol):
+    """Lists the keys of everything in the graph with a label or type (for ``--sync-deletes``).
+
+    Values are returned as the driver gives them, so they can be sent back to delete.
+    """
+
+    def node_keys(self, target: NodeTarget) -> list[list[Any]]: ...
+
+    def relationship_keys(self, target: RelTarget) -> list[Pair]: ...
 
 
 class Neo4jGraphReader:
@@ -120,6 +133,14 @@ class Neo4jGraphReader:
 
     def count_relationships(self, rel_type: str) -> int:
         return int(self._read(cypher.count_type_query(rel_type))[0]["total"])
+
+    def node_keys(self, target: NodeTarget) -> list[list[Any]]:
+        query = cypher.node_keys_query(target.label, target.keys)
+        return [rec["key"] for rec in self._read(query)]
+
+    def relationship_keys(self, target: RelTarget) -> list[Pair]:
+        query = cypher.relationship_keys_query(*target.query_args)
+        return [(rec["start"], rec["end"]) for rec in self._read(query)]
 
 
 _INT64 = (-(2**63), 2**63 - 1)
@@ -198,12 +219,13 @@ class VerifyStats:
     unmatched: int = 0
     mismatched: int = 0
     duplicated: int = 0
+    undeleted: int = 0
     graph_total: int | None = None
     note: str = ""
 
     @property
     def problems(self) -> int:
-        return self.missing + self.unmatched + self.mismatched + self.duplicated
+        return self.missing + self.unmatched + self.mismatched + self.duplicated + self.undeleted
 
     def summary(self) -> str:
         status = "OK" if not self.problems else "DIFFERENT"
@@ -211,6 +233,8 @@ class VerifyStats:
             f"{self.name}: {status} checked={self.checked} missing={self.missing} "
             f"unmatched={self.unmatched} mismatched={self.mismatched} duplicated={self.duplicated}"
         )
+        if self.undeleted:
+            text += f" undeleted={self.undeleted}"
         if self.graph_total is not None:
             text += f" graph_total={self.graph_total}"
         if self.note:
@@ -293,6 +317,7 @@ class Verifier:
         return self.stats
 
     def _run_group(self, group: Group) -> None:
+        self.planner.index_duplicates(group)
         task_lanes = [[t] for t in group.tasks]
         for page, _, _ in self.planner.pages(group, prefetch=self.executor.parallel):
             self.executor.check()
@@ -311,11 +336,14 @@ class Verifier:
     def _check(self, task: Task, page: list[Row]) -> None:
         stats = self.stats[task.name]
         issues = self._issues[task.name]
-        rows = prepare(task, page, quiet=True).rows
+        prepared = prepare(task, page, quiet=True)
         spec = task.spec
         if isinstance(spec, NodeSpec) and spec.map_create_mode == "create":
             stats.note = "create mode: only the graph total is reported"
             return
+        # Deleted rows hold only their key: they are checked for absence, not compared.
+        rows = prepared.rows + prepared.deletes
+        deleted_from = len(prepared.rows)
         stats.checked += len(rows)
         if not rows:
             return
@@ -323,7 +351,10 @@ class Verifier:
             problems = self._fetch(lambda: self.graph.check_nodes(spec, rows), f"{task.name} verify")
             for i, row in enumerate(rows):
                 key = tuple(_hashable(row[k]) for k in spec.key_properties)
-                issues.set(key, self._node_issue(task.name, key, row, problems.get(i)))
+                if i >= deleted_from:
+                    issues.set(key, self._deleted_issue(task.name, key, row, problems.get(i)))
+                else:
+                    issues.set(key, self._node_issue(task.name, key, row, problems.get(i)))
         else:
             assert isinstance(spec, RelationSpec)
             compare = spec.map_create_mode == "merge"
@@ -335,7 +366,10 @@ class Verifier:
                     tuple(_hashable(row[k]) for k in spec.start_key),
                     tuple(_hashable(row[k]) for k in spec.end_key),
                 )
-                issues.set(key, self._relationship_issue(task.name, spec, key, row, problems.get(i)))
+                if i >= deleted_from:
+                    issues.set(key, self._deleted_issue(task.name, key, row, problems.get(i)))
+                else:
+                    issues.set(key, self._relationship_issue(task.name, spec, key, row, problems.get(i)))
 
     @staticmethod
     def _issue(task: str, kind: str, key: Key, row: Row, **extra: Any) -> dict[str, Any]:
@@ -344,6 +378,12 @@ class Verifier:
     def _mismatch(self, task: str, key: Key, row: Row, problem: Problem) -> dict[str, Any]:
         diff = {name: [row.get(name), actual] for name, actual in problem.diff.items()}
         return self._issue(task, "mismatched", key, row, diff=diff)
+
+    def _deleted_issue(self, task: str, key: Key, row: Row, problem: Problem | None) -> dict[str, Any] | None:
+        """A deleted row is fine when nothing has its key (or an end node is gone)."""
+        if problem is not None and (problem.matches == 0 or not problem.has_start or not problem.has_end):
+            return None
+        return self._issue(task, "undeleted", key, row, matches=problem.matches if problem else 1)
 
     def _node_issue(self, task: str, key: Key, row: Row, problem: Problem | None) -> dict[str, Any] | None:
         if problem is None:

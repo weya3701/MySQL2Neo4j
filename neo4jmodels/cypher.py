@@ -158,3 +158,62 @@ def count_label_query(label: str) -> str:
 
 def count_type_query(rel_type: str) -> str:
     return f"MATCH ()-[r:{escape(rel_type)}]->() RETURN count(r) AS total"
+
+
+def delete_nodes_query(label: str, keys: Sequence[str]) -> str:
+    """``$keys``: list of key value lists. Relationships of the nodes go with them."""
+    return "\n".join(
+        [
+            "UNWIND $keys AS key",
+            f"MATCH (n:{escape(label)} {_map_literal(keys, 'key')})",
+            "DETACH DELETE n",
+            "RETURN count(*) AS deleted",
+        ]
+    )
+
+
+def delete_relationships_query(
+    rel_type: str,
+    start_label: str,
+    start_keys: Sequence[str],
+    end_label: str,
+    end_keys: Sequence[str],
+) -> str:
+    """``$rows``: list of ``{"start": [...], "end": [...]}``."""
+    return "\n".join(
+        [
+            "UNWIND $rows AS row",
+            f"MATCH (:{escape(start_label)} {_map_literal(start_keys, 'row.start')})"
+            f"-[r:{escape(rel_type)}]->"
+            f"(:{escape(end_label)} {_map_literal(end_keys, 'row.end')})",
+            "DELETE r",
+            "RETURN count(*) AS deleted",
+        ]
+    )
+
+
+def _key_list(var: str, keys: Sequence[str]) -> str:
+    return "[" + ", ".join(f"{var}.{escape(k)}" for k in keys) + "]"
+
+
+def _has_keys(var: str, keys: Sequence[str]) -> str:
+    return " AND ".join(f"{var}.{escape(k)} IS NOT NULL" for k in keys)
+
+
+def node_keys_query(label: str, keys: Sequence[str]) -> str:
+    """Key values of every node with the label (nodes missing a key property are not ours)."""
+    return f"MATCH (n:{escape(label)}) WHERE {_has_keys('n', keys)} RETURN {_key_list('n', keys)} AS key"
+
+
+def relationship_keys_query(
+    rel_type: str,
+    start_label: str,
+    start_keys: Sequence[str],
+    end_label: str,
+    end_keys: Sequence[str],
+) -> str:
+    return (
+        f"MATCH (a:{escape(start_label)})-[:{escape(rel_type)}]->(b:{escape(end_label)}) "
+        f"WHERE {_has_keys('a', start_keys)} AND {_has_keys('b', end_keys)} "
+        f"RETURN {_key_list('a', start_keys)} AS start, {_key_list('b', end_keys)} AS end"
+    )

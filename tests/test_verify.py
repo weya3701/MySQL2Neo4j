@@ -49,7 +49,7 @@ def test_clean_import_verifies(registry, sink):
     stats = _verify(config, registry, sink)
     assert all(s.problems == 0 for s in stats.values()), [s.summary() for s in stats.values()]
     assert stats["nodes[0]"].checked == 4 and stats["nodes[0]"].graph_total == 4
-    assert stats["relations[0]"].checked == 4
+    assert stats["relations[0]"].checked == 3
 
 
 def test_same_key_on_several_pages_compares_the_last_row(registry, sink):

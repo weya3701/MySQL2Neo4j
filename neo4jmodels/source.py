@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from sqlalchemy import Engine, Select, and_, create_engine, inspect, or_, select
+from sqlalchemy import Engine, Select, and_, create_engine, func, inspect, or_, select
 from sqlalchemy.exc import NoInspectionAvailable
 from sqlalchemy.orm import Mapper
 from sqlalchemy.sql.elements import ColumnElement
@@ -96,6 +96,36 @@ def build_where(model: type[Any], conditions: Sequence[Condition], mode: str) ->
     return or_(*clauses) if mode == "or" else and_(*clauses)
 
 
+def _column(model: type[Any], attr: str, what: str) -> Any:
+    mapper: Mapper[Any] = inspect(model)
+    if attr not in mapper.column_attrs:
+        raise ConfigError(f"{what}: {model.__name__} has no column attribute {attr!r}")
+    return getattr(model, attr)
+
+
+def primary_key_attrs(model: type[Any]) -> list[str]:
+    """Attribute names of the primary key columns (the order rows are read in)."""
+    mapper: Mapper[Any] = inspect(model)
+    return [mapper.get_property_by_column(col).key for col in mapper.primary_key]
+
+
+def window_where(
+    model: type[Any], attr: str, where: ColumnElement[bool] | None, low: Any, high: Any
+) -> ColumnElement[bool]:
+    """``where AND low <= attr <= high``; without ``low``, also the rows where ``attr`` is NULL."""
+    column = _column(model, attr, "incremental.column")
+    window = or_(column <= high, column.is_(None)) if low is None else and_(column >= low, column <= high)
+    return window if where is None else and_(where, window)
+
+
+def max_value(engine: Engine, model: type[Any], attr: str, where: ColumnElement[bool] | None) -> Any:
+    stmt = select(func.max(_column(model, attr, "incremental.column")))
+    if where is not None:
+        stmt = stmt.where(where)
+    with engine.connect() as conn:
+        return conn.execute(stmt).scalar()
+
+
 class TableReader:
     """Reads a mapped table in primary-key order.
 
@@ -115,7 +145,7 @@ class TableReader:
         start_offset: int = 0,
     ) -> None:
         mapper: Mapper[Any] = inspect(model)
-        pk_attrs = [mapper.get_property_by_column(col).key for col in mapper.primary_key]
+        pk_attrs = primary_key_attrs(model)
         available = list(mapper.column_attrs.keys())
         wanted = available if columns is None else list(columns)
         unknown = [c for c in wanted if c not in available]
