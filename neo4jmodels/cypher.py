@@ -85,3 +85,76 @@ def schema_query(kind: SchemaMode, label: str, keys: Sequence[str]) -> str:
         required = f"({props})" if len(keys) > 1 else props
         return f"CREATE CONSTRAINT {name} IF NOT EXISTS {target} REQUIRE {required} IS UNIQUE"
     return f"CREATE INDEX {name} IF NOT EXISTS {target} ON ({props})"
+
+
+def _optional_match(var: str, label: str, keys: Sequence[str], source: str) -> str:
+    return f"OPTIONAL MATCH ({var}:{escape(label)} {_map_literal(keys, source)})"
+
+
+def _diff(var: str) -> str:
+    """Names of the expected properties (``row.props``) that differ on ``var``; nulls compare equal."""
+    return (
+        f"[k IN keys(row.props) WHERE NOT coalesce({var}[k] = row.props[k], "
+        f"{var}[k] IS NULL AND row.props[k] IS NULL)]"
+    )
+
+
+def verify_nodes_query(label: str, keys: Sequence[str]) -> str:
+    """Compare in the database and return only the rows with a problem.
+
+    ``$rows``: list of ``{"i": n, "key": [...], "props": {...}}``. A row is
+    returned when its node is missing (``matches = 0``), duplicated
+    (``matches > 1``) or has differing properties (``diff``: ``[[name, actual]]``).
+    """
+    return "\n".join(
+        [
+            "UNWIND $rows AS row",
+            _optional_match("n", label, keys, "row.key"),
+            "WITH row, collect(n) AS found",
+            "WITH row, size(found) AS matches, found[0] AS n",
+            f"WITH row, matches, n, CASE WHEN n IS NULL THEN [] ELSE {_diff('n')} END AS diff",
+            "WHERE matches <> 1 OR size(diff) > 0",
+            "RETURN row.i AS i, matches, [k IN diff | [k, n[k]]] AS diff",
+        ]
+    )
+
+
+def verify_relationships_query(
+    rel_type: str,
+    start_label: str,
+    start_keys: Sequence[str],
+    end_label: str,
+    end_keys: Sequence[str],
+) -> str:
+    """Like :func:`verify_nodes_query` for relationships.
+
+    ``$rows``: list of ``{"i": n, "start": [...], "end": [...], "props": {...}}``;
+    ``$compare``: whether to compare properties. Also returns rows whose start
+    or end node is missing (``has_start``/``has_end``).
+    """
+    return "\n".join(
+        [
+            "UNWIND $rows AS row",
+            _optional_match("a", start_label, start_keys, "row.start"),
+            "WITH row, collect(a) AS starts",
+            _optional_match("b", end_label, end_keys, "row.end"),
+            "WITH row, starts, collect(b) AS ends",
+            "UNWIND (CASE WHEN size(starts) = 0 THEN [null] ELSE starts END) AS a",
+            "UNWIND (CASE WHEN size(ends) = 0 THEN [null] ELSE ends END) AS b",
+            f"OPTIONAL MATCH (a)-[r:{escape(rel_type)}]->(b)",
+            "WITH row, size(starts) > 0 AS has_start, size(ends) > 0 AS has_end, collect(r) AS found",
+            "WITH row, has_start, has_end, size(found) AS matches, found[0] AS r",
+            "WITH row, has_start, has_end, matches, r,",
+            f"     CASE WHEN r IS NULL OR NOT $compare THEN [] ELSE {_diff('r')} END AS diff",
+            "WHERE NOT has_start OR NOT has_end OR matches <> 1 OR size(diff) > 0",
+            "RETURN row.i AS i, has_start, has_end, matches, [k IN diff | [k, r[k]]] AS diff",
+        ]
+    )
+
+
+def count_label_query(label: str) -> str:
+    return f"MATCH (n:{escape(label)}) RETURN count(n) AS total"
+
+
+def count_type_query(rel_type: str) -> str:
+    return f"MATCH ()-[r:{escape(rel_type)}]->() RETURN count(r) AS total"

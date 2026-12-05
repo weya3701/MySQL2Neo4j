@@ -7,6 +7,7 @@ variables below. The tests drop and recreate ``demo_user`` and empty Neo4j.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 
@@ -32,6 +33,7 @@ MYSQL = {
     "dbpasswd": os.environ.get("IT_MYSQL_PASSWORD", "p@ss:w/rd"),
     "db": os.environ.get("IT_MYSQL_DB", "demo"),
     "data_base_model": "examples.sql_models",
+    "formatter_base_model": "tests.it_formatters",
 }
 NEO4J = {
     "neo_conn": os.environ.get("IT_NEO4J_URI", "bolt://127.0.0.1:7687"),
@@ -109,7 +111,7 @@ def test_demo_import(mysql, neo4j, workdir):
 
 
 def test_relations_with_missing_nodes_are_reported(mysql, neo4j, workdir):
-    assert cli.main(["demo.yaml", "--only", "relations"]) == cli.EXIT_OK
+    assert cli.main(["demo.yaml", "--only", "relations"]) == cli.EXIT_PROBLEMS
     assert _query(neo4j, "MATCH ()-[r]->() RETURN count(r) AS n")[0]["n"] == 0
     log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
     assert "start or end node not found" in log
@@ -159,3 +161,109 @@ def test_resume_after_failure(mysql, neo4j, workdir, monkeypatch):
     assert _query(neo4j, "MATCH ()-[r]->() RETURN count(r) AS n")[0]["n"] == 3
     log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
     assert "already done (checkpoint)" in log
+
+
+BAD_VALUES_YAML = """
+nodes:
+  - model_name: DemoUser
+    formatter_model: BadValues
+    merge_keys: [壞資料測試, 編碼]
+"""
+
+
+def _lines(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_bad_rows_are_rejected_and_the_rest_is_written(mysql, neo4j, workdir):
+    (workdir / "bad.yaml").write_text(BAD_VALUES_YAML, encoding="utf-8")
+    assert cli.main(["bad.yaml"]) == cli.EXIT_PROBLEMS
+
+    codes = _query(neo4j, "MATCH (n:壞資料測試) RETURN n.編碼 AS c ORDER BY c")
+    assert [c["c"] for c in codes] == ["C001", "C003", "C005"]
+    rejects = _lines(workdir / "logs" / "bad.rejects.jsonl")
+    assert sorted((r["row"]["編碼"], r["error_code"]) for r in rejects) == [
+        ("C002", "Neo.ClientError.Statement.TypeError"),
+        ("C004", "OverflowError"),
+    ]
+    log = (workdir / "logs" / "bad.log").read_text(encoding="utf-8")
+    assert "isolating bad rows" in log and "rejected=2" in log
+
+    # The rejected rows show up as missing when verifying.
+    assert cli.main(["bad.yaml", "--verify-only"]) == cli.EXIT_PROBLEMS
+    issues = _lines(workdir / "logs" / "bad.verify.jsonl")
+    assert sorted((i["kind"], i["key"][0]) for i in issues) == [("missing", "C002"), ("missing", "C004")]
+
+    # --max-rejects stops the import.
+    assert cli.main(["bad.yaml", "--max-rejects", "1"]) == cli.EXIT_FAILED
+
+
+ALL_COLUMNS_YAML = """
+nodes:
+  - model_name: DemoUser
+    merge_keys: [使用者, id]
+"""
+
+
+def test_verify_passes_after_import_and_finds_tampering(mysql, neo4j, workdir):
+    assert cli.main(["demo.yaml", "--verify"]) == cli.EXIT_OK
+    log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
+    assert "Verification passed" in log
+    assert not (workdir / "logs" / "demo.verify.jsonl").exists()
+
+    # Every column, including a DATETIME, survives the round trip.
+    (workdir / "all.yaml").write_text(ALL_COLUMNS_YAML, encoding="utf-8")
+    assert cli.main(["all.yaml", "--verify"]) == cli.EXIT_OK
+
+    with neo4j.session() as s:
+        s.run("MATCH (c:客戶 {完整姓名: '王小明'}) SET c.年齡 = 99").consume()
+        s.run("MATCH (:客戶 {完整姓名: '李美麗'})-[r]->() DELETE r").consume()
+        s.run("CREATE (:客戶其他資訊 {姓名: '大文'})").consume()
+    assert cli.main(["demo.yaml", "--verify-only"]) == cli.EXIT_PROBLEMS
+    issues = _lines(workdir / "logs" / "demo.verify.jsonl")
+    found = sorted((i["task"].split(" ")[0], i["kind"]) for i in issues)
+    assert found == [
+        ("nodes[0]", "mismatched"),
+        ("nodes[1]", "duplicated"),
+        ("relations[0]", "missing"),
+    ]
+    mismatch = next(i for i in issues if i["kind"] == "mismatched")
+    assert mismatch["diff"] == {"年齡": [30, 99]}
+
+
+SAME_LABEL_YAML = """
+nodes:
+  - model_name: DemoUser
+    formatter_conf: {attrs: {idcode: 編碼, age: 年齡}}
+    merge_keys: [平行測試, 編碼]
+    model_conditions: [{attr: age, operation: lt, value: 35}]
+  - model_name: DemoUser
+    formatter_conf: {attrs: {idcode: 編碼, name: 名}}
+    merge_keys: [平行測試, 編碼]
+  - model_name: DemoUser
+    formatter_conf: {attrs: {idcode: 編碼}}
+    merge_keys: [平行測試, 編碼]
+    model_conditions: [{attr: age, operation: gte, value: 35}]
+"""
+
+
+def test_parallel_import_and_verify(mysql, neo4j, workdir):
+    with mysql.begin() as conn:
+        conn.execute(
+            text("INSERT INTO demo_user (full_name, age, id_code, name) VALUES (:f, :a, :i, :n)"),
+            [{"f": f"使用者{i}", "a": i % 80, "i": f"P{i:05d}", "n": f"名{i}"} for i in range(3000)],
+        )
+    args = ["--workers", "4", "--batch-size", "250", "--verify"]
+    assert cli.main(["demo.yaml", *args]) == cli.EXIT_OK
+    log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
+    assert "Verification passed" in log and "parallel lane" in log
+    assert _query(neo4j, "MATCH (n:客戶) RETURN count(n) AS n")[0]["n"] == 3004
+
+    # Three groups merge into the same label without a unique constraint:
+    # they must be serialized, so no duplicate nodes appear.
+    (workdir / "same.yaml").write_text(SAME_LABEL_YAML, encoding="utf-8")
+    assert cli.main(["same.yaml", *args]) == cli.EXIT_OK
+    dupes = _query(
+        neo4j, "MATCH (n:平行測試) WITH n.編碼 AS k, count(*) AS c WHERE c > 1 RETURN count(k) AS n"
+    )
+    assert dupes[0]["n"] == 0

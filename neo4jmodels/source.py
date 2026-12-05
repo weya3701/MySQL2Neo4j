@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -34,10 +35,17 @@ _OPERATIONS: dict[str, Callable[[Any, Any], ColumnElement[bool]]] = {
 class SourceRegistry:
     """Keeps one engine per SQL environment for the whole run."""
 
-    def __init__(self, envs: dict[str, SQLEnv], engine_factory: Callable[..., Engine] = create_engine):
+    def __init__(
+        self,
+        envs: dict[str, SQLEnv],
+        engine_factory: Callable[..., Engine] = create_engine,
+        pool_size: int = 2,
+    ):
         self._envs = envs
         self._engines: dict[str, Engine] = {}
         self._engine_factory = engine_factory
+        self._pool_size = pool_size
+        self._lock = threading.Lock()
 
     def env(self, name: str) -> SQLEnv:
         try:
@@ -46,13 +54,14 @@ class SourceRegistry:
             raise ConfigError(f"unknown SQL environment {name!r}") from None
 
     def engine(self, name: str) -> Engine:
-        if name not in self._engines:
-            url = self.env(name).url()
-            kwargs: dict[str, Any] = {"pool_pre_ping": True}
-            if not url.startswith("sqlite"):
-                kwargs.update(pool_size=2, max_overflow=0, pool_recycle=3600)
-            self._engines[name] = self._engine_factory(url, **kwargs)
-        return self._engines[name]
+        with self._lock:
+            if name not in self._engines:
+                url = self.env(name).url()
+                kwargs: dict[str, Any] = {"pool_pre_ping": True}
+                if not url.startswith("sqlite"):
+                    kwargs.update(pool_size=self._pool_size, max_overflow=2, pool_recycle=3600)
+                self._engines[name] = self._engine_factory(url, **kwargs)
+            return self._engines[name]
 
     def model(self, env_name: str, model_name: str) -> type[Any]:
         module_name = self.env(env_name).data_base_model

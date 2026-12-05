@@ -49,3 +49,17 @@ def test_missing_neo4j_settings_is_a_config_error(workdir):
 def test_bad_batch_size(workdir):
     with pytest.raises(SystemExit):
         cli.main(["conf/demo.yaml", "--batch-size", "0"])
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--verify", "--dry-run"],
+        ["--verify", "--verify-only"],
+        ["--verify-only", "--dry-run"],
+        ["--max-rejects", "-1"],
+    ],
+)
+def test_invalid_flag_combinations(workdir, flags):
+    with pytest.raises(SystemExit):
+        cli.main(["conf/demo.yaml", *flags])
