@@ -1,0 +1,87 @@
+"""Cypher statements. Labels, types and property names are always escaped."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import Literal
+
+SchemaMode = Literal["index", "constraint"]
+
+
+def escape(name: str) -> str:
+    """Quote an identifier with backticks, e.g. ``客戶-其他資訊`` → ``\\`客戶-其他資訊\\```."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"invalid Cypher identifier: {name!r}")
+    return "`" + name.replace("`", "``") + "`"
+
+
+def _map_literal(props: Sequence[str], source: str) -> str:
+    return "{" + ", ".join(f"{escape(p)}: {source}[{i}]" for i, p in enumerate(props)) + "}"
+
+
+def merge_nodes_query(label: str, keys: Sequence[str], extra_labels: Sequence[str]) -> str:
+    """``$rows``: list of ``{"key": [key values], "props": {...}}``."""
+    lines = [
+        "UNWIND $rows AS row",
+        f"MERGE (n:{escape(label)} {_map_literal(keys, 'row.key')})",
+        "SET n += row.props",
+    ]
+    if extra_labels:
+        lines.append("SET n" + "".join(f":{escape(lb)}" for lb in extra_labels))
+    lines.append("RETURN count(n) AS written")
+    return "\n".join(lines)
+
+
+def create_nodes_query(labels: Sequence[str]) -> str:
+    """``$rows``: list of ``{"props": {...}}``."""
+    label_str = "".join(f":{escape(lb)}" for lb in labels)
+    return "\n".join(
+        [
+            "UNWIND $rows AS row",
+            f"CREATE (n{label_str})",
+            "SET n = row.props",
+            "RETURN count(n) AS written",
+        ]
+    )
+
+
+def relationships_query(
+    rel_type: str,
+    start_label: str,
+    start_keys: Sequence[str],
+    end_label: str,
+    end_keys: Sequence[str],
+    mode: Literal["merge", "create"],
+) -> str:
+    """``$rows``: list of ``{"i": n, "start": [...], "end": [...], "props": {...}}``.
+
+    End nodes are found with ``MATCH``: a row whose end node does not exist
+    writes nothing. ``matched`` counts the rows that were written.
+    """
+    verb = "MERGE" if mode == "merge" else "CREATE"
+    return "\n".join(
+        [
+            "UNWIND $rows AS row",
+            f"MATCH (a:{escape(start_label)} {_map_literal(start_keys, 'row.start')})",
+            f"MATCH (b:{escape(end_label)} {_map_literal(end_keys, 'row.end')})",
+            f"{verb} (a)-[r:{escape(rel_type)}]->(b)",
+            "SET r += row.props",
+            "RETURN count(DISTINCT row.i) AS matched",
+        ]
+    )
+
+
+def schema_name(kind: SchemaMode, label: str, keys: Sequence[str]) -> str:
+    raw = "_".join([kind, label, *keys])
+    return "m2n_" + re.sub(r"\s+", "_", raw)
+
+
+def schema_query(kind: SchemaMode, label: str, keys: Sequence[str]) -> str:
+    name = escape(schema_name(kind, label, keys))
+    props = ", ".join(f"n.{escape(k)}" for k in keys)
+    target = f"FOR (n:{escape(label)})"
+    if kind == "constraint":
+        required = f"({props})" if len(keys) > 1 else props
+        return f"CREATE CONSTRAINT {name} IF NOT EXISTS {target} REQUIRE {required} IS UNIQUE"
+    return f"CREATE INDEX {name} IF NOT EXISTS {target} ON ({props})"

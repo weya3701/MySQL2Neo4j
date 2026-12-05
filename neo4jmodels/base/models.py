@@ -1,56 +1,56 @@
+from __future__ import annotations
+
+from typing import Any, ClassVar
+
 from neo4jmodels.base.fields import Field
 
 
-class ModelMetaclass(type):
-    def __new__(cls, name, base, attrs):
-        if name == "Model":
-            return type.__new__(cls, name, base, attrs)
-        mappings = dict()
+class Model(dict[str, Any]):
+    """A dict holding one source row, with declared :class:`Field` mappings.
 
-        for k, v in attrs.items():
-            # FIXME. Improve implement.
-            if isinstance(v, Field):
-                mappings[k] = v
+    Subclass it and declare fields as class attributes::
 
-        for k in mappings.keys():
-            attrs.pop(k)
-            attrs['__mappings__'] = mappings
-            attrs['__table__'] = name
+        class Customer(Model):
+            fullname = Field("完整姓名")
+            age = Field("年齡", column_type=int)
 
-        return type.__new__(cls, name, base, attrs)
+    ``Customer(**row).convert()`` returns ``{"完整姓名": ..., "年齡": ...}``.
+    Fields are inherited by subclasses.
+    """
 
+    __fields__: ClassVar[dict[str, Field]] = {}
+    __mappings__: ClassVar[dict[str, Field]] = {}
+    __table__: ClassVar[str] = "Model"
 
-class Model(dict, metaclass=ModelMetaclass):
-    def __init__(self, **kw):
-        super(Model, self).__init__(**kw)
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        fields: dict[str, Field] = {}
+        for base in reversed(cls.__mro__[1:]):
+            fields.update(getattr(base, "__fields__", {}))
+        for key, value in list(vars(cls).items()):
+            if isinstance(value, Field):
+                fields[key] = value
+                delattr(cls, key)
+        cls.__fields__ = fields
+        cls.__mappings__ = fields
+        cls.__table__ = cls.__name__
 
-    def __getattr__(self, key):
+    def __getattr__(self, key: str) -> Any:
         try:
             return self[key]
         except KeyError:
-            raise AttributeError(
-                r"'Model' object has no attribute '%s'" % key
-            )
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {key!r}") from None
 
-    def __setattr__(self, key, value):
-        self.__mappings__[key] = value
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
 
-    def to_json(self):
+    @classmethod
+    def source_attributes(cls) -> list[str]:
+        return list(cls.__fields__)
 
-        rsp = dict()
-        for key, value in self.__mappings__.items():
-            rsp[value.name] = value.callback_func(
-                getattr(self, key, value.default_value)
-            )
-        return rsp
+    def convert(self) -> dict[str, Any]:
+        return {
+            field.name: field.resolve(self.get(key), key in self) for key, field in self.__fields__.items()
+        }
 
-    def convert(self):
-        rsp = dict()
-        for key, value in self.__mappings__.items():
-            # FIXME. Improve implement.
-            if isinstance(value, Field):
-                rsp[value.name] = value.callback_func(
-                    getattr(self, key, value.default_value)
-                )
-
-        return rsp
+    to_json = convert

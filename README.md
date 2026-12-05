@@ -1,154 +1,189 @@
 # MySQL to Neo4j 資料庫遷移工具
 
-這是一個可配置的 ETL (Extract, Transform, Load) 工具，專為將資料從 MySQL 關係型資料庫遷移到 Neo4j 圖形資料庫而設計。
+這是一個以設定檔驅動的 ETL 工具，用來把 MySQL 關聯式資料庫的資料搬進 Neo4j 圖形資料庫。
 
-此工具透過讀取 YAML 設定檔來定義整個遷移流程，包括資料來源、資料轉換規則、目標節點 (Node) 與關聯 (Relationship) 的結構。它利用 SQLAlchemy 進行資料抽取，使用 Pandas DataFrame 進行資料處理，並透過 py2neo 將結構化資料高效地載入 Neo4j。
+整個流程寫在 YAML 設定檔裡，包括資料來源、欄位轉換、資料清理規則，以及要建立的節點 (Node) 與關聯 (Relationship)。工具用 SQLAlchemy 讀取資料，用官方 `neo4j` Python driver 以 `UNWIND … MERGE` 批次寫入 Neo4j。
+
+> 2.0 版是全面改寫，與 1.x 有不相容的地方，升級前請先看[從 1.x 升級](#從-1x-升級)。
 
 ## 核心功能
 
-  * **設定檔驅動**：所有 ETL 邏輯皆由 YAML 檔定義，無需修改程式碼即可調整遷移流程。
-  * **彈性的資料轉換**：支援透過 `formatter` 自定義欄位名稱與對應，並可在載入前對資料集進行鏈式操作 (如去重、移除空值、篩選欄位)。
-  * **分頁式讀取**：可設定 `offset` 和 `limit`，批次處理大量資料，避免記憶體耗盡。
-  * **節點與關聯的精確對應**：能夠精確定義節點的標籤 (Label)、合併鍵 (Merge Key)，以及節點之間關聯的起始點、終點與類型。
-  * **自動化與日誌記錄**：主程式 `neoImport.py` 可自動執行 YAML 中定義的所有任務，並記錄詳細的執行日誌，包括成功、失敗與錯誤資訊。
-  * **環境隔離**：透過 `.env` 檔管理資料庫連線資訊，將敏感的配置與主要程式碼分離。
+* **設定檔驅動**：ETL 邏輯全部寫在 YAML，啟動時先完整驗證，打錯欄位名稱會立刻報錯並指出位置。
+* **穩定的分頁讀取**：單一主鍵的資料表採用 keyset 分頁 (`WHERE pk > :last ORDER BY pk`)，不會漏資料或重複，深分頁也不會變慢。
+* **先節點、後關聯**：先把所有節點寫完，再寫關聯，因此關聯的起訖節點一定已經存在。找不到起訖節點的關聯會被記錄下來，不會悄悄遺失。
+* **共用查詢**：讀同一張表、條件也相同的多個設定，每頁只查詢一次，而且只 `SELECT` 實際需要的欄位。
+* **索引或唯一性約束**：啟動時依 merge key 一次建好索引 (`index`) 或唯一性約束 (`constraint`)。
+* **可靠性**：只對暫時性錯誤（斷線、deadlock、Neo4j 暫時無法服務）做指數退避重試；中斷後可以用 `--resume` 從 checkpoint 接續。
+* **多資料來源**：YAML 的 `env` 可以指定不同的 MySQL 連線設定。
+* **安全性**：密碼會自動做 URL 編碼，不會出現在日誌中；Cypher 識別字一律以反引號跳脫。
 
-## 技術架構
+## 安裝
 
-  * **資料庫 ORM**: `SQLAlchemy`
-  * **Neo4j 驅動**: `py2neo`
-  * **資料處理**: `pandas`
-  * **設定檔解析**: `PyYAML`
-  * **環境變數管理**: `python-dotenv`
-  * **核心設計模式**:
-      * **工廠模式 (`node_map_factory.py`)**: 用於生成節點和關聯資料的工廠。
-      * **抽象基礎類別 (`dfmodels.py`)**: 定義了 DataFrame 創建者的通用介面。
-      * **模型化 (`base/models.py`, `env.py`)**: 將 YAML 設定、環境變數及日誌格式都模型化，提高程式碼的穩定性與可讀性。
-
-## 如何設定與執行
-
-### 1\. 安裝依賴套件
-
-首先，請確認已安裝所有必要的 Python 套件。可以透過 `requirements.txt` 檔案進行安裝：
+需要 Python 3.10 以上，以及 Neo4j 4.4 以上（`schema_mode: constraint` 需要 Neo4j 5 以上）。
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt   # 已鎖定版本的相依套件
+pip install -e . --no-deps        # 安裝 mysql2neo4j 指令
 ```
 
-### 2\. 設定環境變數
+## 設定環境變數
 
-在專案根目錄下建立一個 `.env` 檔案。此檔案用於存放 MySQL 和 Neo4j 資料庫的連線資訊。
+複製 `.env.example` 為 `.env` 再填入連線資訊。`.env` 已列入 `.gitignore`，請勿 commit。
 
 ```env
-# .env 檔案範例
+# SQL 環境 "ETLSQL"（YAML 預設的 env）
+host=127.0.0.1:3306
+dbaccount=etl
+dbpasswd=change-me          # 特殊字元（@ : / 等）會自動做 URL 編碼
+db=demo
+data_base_model=examples.sql_models      # SQLAlchemy 模型所在的模組
+formatter_base_model=examples.formatters # 選用：formatter_model 類別所在的模組
+# dbengine=mysql+pymysql://{dbaccount}:{dbpasswd}@{host}/{db}   # 選用，這是預設值
 
-# MySQL 資料庫連線資訊
-dbengine="mysql+pymysql://{dbaccount}:{dbpasswd}@{host}/{db}"
-host="your_mysql_host"
-dbaccount="your_mysql_username"
-dbpasswd="your_mysql_password"
-db="your_mysql_database"
-
-# Neo4j 資料庫連線資訊
-neo_conn="bolt://your_neo4j_host:7687"
-neo_account="your_neo4j_username"
-neo_token="your_neo4j_password"
-
-# ORM 和 Formatter 的 Python 模組路徑
-data_base_model="path.to.your.sql_models"
-formatter_base_model="path.to.your.format_models"
+# Neo4j
+neo_conn=bolt://127.0.0.1:7687
+neo_account=neo4j
+neo_token=change-me
+# neo_database=neo4j        # 選用
 ```
 
-### 3\. 定義遷移規則 (YAML)
+**多個 SQL 環境**：YAML 寫 `env: CRM` 時，程式會讀 `CRM_host`、`CRM_dbaccount`、`CRM_dbpasswd`、`CRM_db`、`CRM_data_base_model`（以及選用的 `CRM_dbengine`、`CRM_formatter_base_model`）。只有預設環境 `ETLSQL` 能使用不加前綴的名稱。缺少必要的變數時，程式會列出缺少的變數名稱並結束。
 
-在 `yaml/` 資料夾中建立您的設定檔 (例如 `demo.yaml`)。此檔案是整個 ETL 流程的核心。
+## 撰寫遷移設定 (YAML)
+
+完整範例見 [`yaml/demo.yaml`](yaml/demo.yaml)，搭配的 SQLAlchemy 模型在 [`examples/sql_models.py`](examples/sql_models.py)。
 
 ```yaml
-# yaml/demo.yaml
+description: "示範設定"
+offset: 0            # 第一頁之前略過的筆數
+limit: 5000          # 每頁筆數（可用 --batch-size 覆寫）
+schema_mode: index   # index（預設）| constraint（唯一性約束）| none
 
-description: "Neo4j 節點與關聯的示範設定"
-serviceVersion: 1.0
-offset: 0
-limit: 5000
-
-# 定義要建立的節點
 nodes:
-  - env: ETLSQL # 使用 .env 中的 ETLSQL 環境設定
-    model_name: DemoUser # SQLAlchemy ORM 模型名稱
-    formatter_conf: # 資料格式化設定
-      model_name: CustomerModel # Formatter 類別名稱
-      attrs: # 欄位對應: {新欄位名: 來源欄位名}
-        fullname: "完整姓名"
-        age: "年齡"
-        idcode: "客戶編碼"
-    df_action_map: # DataFrame 操作
-      deduplicates: # 根據以下欄位去重
-        - "客戶編碼"
-      remove_empty_rows: # 如果以下欄位為空，則移除該行
-        - "完整姓名"
-        - "客戶編碼"
-    merge_keys: # 在 Neo4j 中 Merge 節點時使用的鍵
-      - "客戶" # 節點 Label
-      - "完整姓名" # 節點屬性
-    node_label: # 為此節點設定的 Label
-      - "客戶"
-
-# 定義要建立的關聯
-relations:
-  - env: ETLSQL
-    model_name: DemoUser
-    relation_name: "客戶-其他資訊" # 關聯的名稱 (類型)
-    start_key: "完整姓名" # 來源資料中，代表起始節點的欄位
-    end_key: "姓名" # 來源資料中，代表結束節點的欄位
-    formatter_conf:
-      model_name: CustomerRel
+  - env: ETLSQL               # 環境名稱，預設為 ETLSQL
+    model_name: DemoUser      # data_base_model 模組中的 SQLAlchemy 類別
+    formatter_conf:           # 欄位對應：{來源屬性: 輸出屬性}
       attrs:
-        fullname: "完整姓名"
-        name: "姓名"
-    start_node_key: # 起始節點的查找鍵 (對應 node 的 merge_keys)
-      - "客戶"
-      - "完整姓名"
-    end_node_key: # 結束節點的查找鍵
-      - "客戶其他資訊"
-      - "姓名"
+        fullname: 完整姓名
+        age: 年齡
+        idcode: 客戶編碼
+    model_conditions:         # 選用的篩選條件
+      - attr: created_at
+        operation: gte        # eq | ne | lt | gt | lte | gte | in
+        value: 7
+        value_type: DateTime  # DateTime：value 代表「N 天前的 00:00」
+    mode: and                 # 多個條件之間的關係：and | or
+    df_action_map:            # 依照寫出的順序執行
+      deduplicates: [客戶編碼]          # 重複時保留最後一筆
+      remove_empty_rows: [完整姓名]     # 移除這些欄位為空的資料列
+      filter_column: [完整姓名, 年齡]   # 只保留這些欄位
+    merge_keys: [客戶, 完整姓名]       # [Label, 屬性, ...]：MERGE 的依據
+    node_label: [客戶]                 # 額外加上的 Label
+    map_create_mode: merge             # merge（預設）| create
+
+relations:
+  - model_name: DemoUser
+    relation_name: 客戶-其他資訊      # 關聯類型
+    start_key: 完整姓名               # 資料列中代表起點鍵值的欄位（可為清單）
+    end_key: 姓名
+    formatter_conf:
+      attrs: {fullname: 完整姓名, name: 姓名}
+    start_node_key: [客戶, 完整姓名]  # 起點節點的 [Label, 屬性, ...]
+    end_node_key: [客戶其他資訊, 姓名]
 ```
 
-### 4\. 執行遷移
+補充說明：
 
-一切準備就緒後，透過命令列執行 `neoImport.py`，並將您的設定檔路徑作為參數傳入。
+* `formatter_conf` 與 `formatter_model` 擇一使用。`formatter_model` 指定 `formatter_base_model` 模組中一個繼承 `neo4jmodels.base.Model` 的類別（範例見 [`examples/formatters.py`](examples/formatters.py)）；兩者都不設定時，會輸出模型的所有欄位。
+* merge key、`start_key` 或 `end_key` 為空的資料列會略過，並記錄在日誌中。
+* `DECIMAL` 會轉成浮點數，`JSON` 物件會轉成字串；日期與時間型別會原樣寫入。
+* `map_create_mode: create` 每次執行都會新增資料，不具冪等性：重試或用 `--resume` 接續時可能產生重複資料。需要可以重複執行時，請使用 `merge`。
+
+## 執行
 
 ```bash
-python neoImport.py yaml/demo.yaml
+mysql2neo4j yaml/demo.yaml                     # 或：python neoImport.py yaml/demo.yaml
+mysql2neo4j yaml/demo.yaml --dry-run           # 只讀取與轉換，不寫入 Neo4j
+mysql2neo4j yaml/demo.yaml --only nodes        # 只匯入節點（或 relations）
+mysql2neo4j yaml/demo.yaml --batch-size 2000
+mysql2neo4j yaml/demo.yaml --resume            # 從上次中斷的位置繼續
 ```
 
-程式將會：
+| 選項 | 說明 |
+| --- | --- |
+| `--dry-run` | 不連線 Neo4j，只記錄會執行的 Cypher（搭配 `--log-level DEBUG` 可看到完整語句） |
+| `--batch-size N` | 每頁筆數，會覆寫 YAML 的 `limit` |
+| `--only nodes\|relations` | 只執行其中一個階段 |
+| `--resume` | 讀取 `logs/<設定檔名>.checkpoint.json`，跳過已完成的部分，從記錄的游標繼續 |
+| `--log-dir DIR` | 日誌與 checkpoint 存放的資料夾，預設為 `logs/`（不存在時會自動建立） |
+| `--log-level` | `DEBUG`、`INFO`、`WARNING`、`ERROR` |
+| `--env-file FILE` | dotenv 檔案，預設為 `.env` |
+| `--retries N` | 暫時性錯誤的最多嘗試次數，預設為 5 |
 
-1.  讀取並解析 `yaml/demo.yaml`。
-2.  連接到 MySQL 資料庫並根據設定分頁提取資料。
-3.  對資料進行格式化與清理。
-4.  連接到 Neo4j 並建立或更新對應的節點與關聯。
-5.  在 `logs/` 資料夾中生成執行日誌。
+日誌會同時輸出到終端機與 `logs/<設定檔名>.log`，每一行都有時間戳記。結束時會印出每個設定的統計：讀取筆數 `read`、被 `df_action_map` 篩掉的筆數 `filtered`、因鍵值為空而略過的筆數 `skipped`、寫入筆數 `written`，以及找不到起訖節點的關聯筆數 `unmatched`。
+
+結束代碼：`0` 表示成功；`1` 表示匯入失敗，checkpoint 會保留，可以用 `--resume` 繼續；`2` 表示設定或環境變數有錯誤。
 
 ## 專案結構
 
 ```
 .
-├── logs/                      # 存放執行日誌
-├── models/
-│   └── logFormatter/
-│       └── formatter.py       # 定義日誌的資料模型
 ├── neo4jmodels/
-│   ├── base/                  # 自定義 Model 和 Field 的基礎類別
-│   ├── CreateDataFrame*.py    # 從不同資料來源創建 DataFrame 的類別
-│   ├── DataFrameActor.py      # DataFrame 的操作封裝
-│   ├── env.py                 # 環境變數載入與模型化
-│   ├── node_data_factory.py   # 資料提取與格式化的工廠
-│   ├── node_map_factory.py    # Neo4j 節點與關聯的生成與建立
-│   └── utils.py               # 資料庫連線等工具函式
-├── settings/                  # 專案設定
-├── yaml/
-│   └── demo.yaml              # ETL 流程設定檔
-├── neoImport.py               # 主執行程式
-├── requirements.txt           # 依賴套件列表
-└── README.md                  # 本文件
+│   ├── base/          # Model / Field：自訂 formatter 用的基礎類別
+│   ├── cli.py         # 命令列入口
+│   ├── config.py      # YAML 結構定義與驗證（pydantic）
+│   ├── env.py         # 環境變數（多個 SQL 環境、Neo4j）
+│   ├── source.py      # SQL 讀取、篩選條件、keyset 分頁
+│   ├── formatter.py   # 欄位轉換
+│   ├── transforms.py  # 去重、移除空值、篩選欄位、型別轉換
+│   ├── cypher.py      # Cypher 語句產生（含識別字跳脫）
+│   ├── sink.py        # Neo4j 寫入 / dry-run
+│   ├── pipeline.py    # 執行流程：分組、先節點後關聯、統計
+│   ├── retry.py       # 暫時性錯誤重試
+│   └── checkpoint.py  # 斷點續跑
+├── examples/          # 範例 SQLAlchemy 模型、formatter、示範資料
+├── yaml/demo.yaml     # 範例設定
+├── tests/             # 單元測試與整合測試
+├── docker-compose.yml # 本機 MySQL + Neo4j
+└── neoImport.py       # 相容 1.x 的入口
 ```
+
+## 開發
+
+```bash
+pip install -r requirements-dev.txt -e . --no-deps
+ruff check . && ruff format --check . && mypy
+pytest                                  # 單元測試（使用 SQLite，不需要外部服務）
+
+docker compose up -d                    # 啟動 MySQL 與 Neo4j
+M2N_IT=1 IT_MYSQL_PASSWORD=etl-pass pytest -m integration   # 整合測試會重建 demo_user 並清空 Neo4j
+```
+
+要更新鎖定的版本時：
+
+```bash
+uv pip compile pyproject.toml -U -o requirements.txt --python-version 3.10
+```
+
+```bash
+uv pip compile pyproject.toml -U --extra dev -o requirements-dev.txt --python-version 3.10
+```
+
+GitHub Actions（`.github/workflows/ci.yml`）會執行 lint、型別檢查，以及在 Python 3.10 和 3.13 上連同 MySQL、Neo4j 服務跑整合測試。
+
+## 從 1.x 升級
+
+* **py2neo → neo4j driver、移除 pandas**：相依套件請重新安裝。`DataFrameActor`、`node_map_factory`、`node_data_factory` 等模組已移除。
+* **YAML 會嚴格驗證**：未知的欄位會直接報錯，不再被忽略或反覆重試。`model_conditions` 中無法辨識的 `operation`、`mode`，以及模型中不存在的屬性，也都會報錯。
+* **關聯改在所有節點完成後才寫入**：結果比 1.x 完整，因為 1.x 會漏掉起訖節點位於後面分頁的關聯。
+* **自訂 formatter 的 `Model`/`Field`**：
+  * 寫法不變。
+  * `Field` 的 `call` 參數已移除。
+  * `column_type` 現在真的會轉換型別，預設 `None` 表示不轉換。
+  * `default_value` 可以是函式。
+  * 指定的 formatter 類別找不到時會報錯，不再悄悄改為輸出原始資料。
+* **日誌**：
+  * 改為標準 logging 格式並附上時間戳記。
+  * 檔名取自設定檔名，例如 `yaml/demo.yaml` 會寫入 `logs/demo.log`。
+  * 不再把 Neo4j 連線資訊印到 stdout。
+* **索引**：新的索引名稱為 `m2n_index_<Label>_<屬性>`。1.x 以 Label 命名的舊索引，因為涵蓋相同的 Label 與屬性，所以會被沿用，不會重複建立。
