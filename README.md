@@ -78,7 +78,7 @@ nodes:
         value_type: DateTime  # DateTime：value 代表「N 天前的 00:00」
     mode: and                 # 多個條件之間的關係：and | or
     df_action_map:            # 依照寫出的順序執行
-      deduplicates: [客戶編碼]          # 重複時保留最後一筆
+      deduplicates: [客戶編碼]          # 重複時保留最後一筆（以整個來源為範圍，不只同一頁）
       remove_empty_rows: [完整姓名]     # 移除這些欄位為空的資料列
       filter_column: [完整姓名, 年齡]   # 只保留這些欄位
     merge_keys: [客戶, 完整姓名]       # [Label, 屬性, ...]：MERGE 的依據
@@ -107,7 +107,20 @@ relations:
 * `formatter_conf` 與 `formatter_model` 擇一使用。`formatter_model` 指定 `formatter_base_model` 模組中一個繼承 `neo4jmodels.base.Model` 的類別（範例見 [`examples/formatters.py`](examples/formatters.py)）；兩者都不設定時，會輸出模型的所有欄位。
 * merge key、`start_key` 或 `end_key` 為空的資料列會略過，並記錄在日誌中。
 * `DECIMAL` 會轉成浮點數，`JSON` 物件會轉成字串；日期與時間型別會原樣寫入。
+* `deduplicates` 以整個來源為範圍，保留每個鍵值在讀取順序（主鍵順序）中的最後一筆，詳見下方「跨頁去重」。
 * `map_create_mode: create` 每次執行都會新增資料，不具冪等性：重試或用 `--resume` 接續時可能產生重複資料。需要可以重複執行時，請使用 `merge`。
+
+### 跨頁去重
+
+資料是一頁一頁讀取與寫入的。重複的資料列如果分散在不同頁，只在每一頁內去重是不夠的，因此程式會視情況處理：
+
+* **merge key 包含在 `deduplicates` 的欄位中**（例如兩者都是 `客戶編碼`）：重複的資料列寫入的是同一個節點，後面那頁會覆寫前面的結果，最後留下的就是最後一筆。只需要在每頁內去重，不必額外讀取。
+* **其他情況**：merge key 不在 `deduplicates` 中（例如 `yaml/demo.yaml` 以 `客戶編碼` 去重，卻以 `完整姓名` 合併）、使用 `map_create_mode: create`，或 `remove_empty_rows` 排在 `deduplicates` 之後。這時較早的重複資料列會多建立一個節點，或留下本來不該存在的資料。因此程式會先完整讀取一次來源，記下每個去重鍵值最後一筆的主鍵，正式讀取時再略過已被後面資料列取代的資料。
+  * 這一輪只讀取與轉換，不寫入；在 6 萬筆的範例上約多花 0.6 秒。記憶體用量與不重複的鍵值數成正比。
+  * 匯入、核對（`--verify`）與硬刪除清掃都使用相同的結果，所以被取代的資料列不會被核對為「遺漏」，清掃時則視為不存在。
+  * 搭配 `incremental` 時，這一輪仍會讀取整個來源，因為某個鍵值的最後一筆可能不在本次的讀取範圍內。想省下這次讀取，可以把 merge key 加入 `deduplicates`。
+  * 這一輪結束後才新增的資料列，不會被略過。
+* 注意：如果節點設定有去重，但產生關聯的設定沒有，被取代的資料列仍會產生關聯，而找不到起點或終點節點（`unmatched`）。這種情況請在關聯設定使用相同的 `deduplicates`。
 
 ## 執行
 

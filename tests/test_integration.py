@@ -115,7 +115,7 @@ def test_relations_with_missing_nodes_are_reported(mysql, neo4j, workdir):
     assert _query(neo4j, "MATCH ()-[r]->() RETURN count(r) AS n")[0]["n"] == 0
     log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
     assert "start or end node not found" in log
-    assert "unmatched=4" in log
+    assert "unmatched=3" in log
 
 
 def test_constraint_mode_and_create_mode(mysql, neo4j, workdir):
@@ -355,3 +355,20 @@ def test_incremental_sync_and_deletes(mysql, neo4j, workdir):
     assert cli.main(["sync.yaml", "--sync-deletes"]) == cli.EXIT_FAILED
     assert _codes(neo4j) == ["C003", "C004", "C006"]
     assert "--max-delete-ratio" in (workdir / "logs" / "sync.log").read_text(encoding="utf-8")
+
+
+def test_duplicates_across_pages(mysql, neo4j, workdir):
+    """yaml/demo.yaml deduplicates on 客戶編碼 but merges on 完整姓名."""
+    with mysql.begin() as conn:
+        conn.execute(
+            text("INSERT INTO demo_user (full_name, age, id_code, name) VALUES (:f, 31, 'C001', '小明')"),
+            {"f": "王小明改"},
+        )
+    assert cli.main(["demo.yaml", "--batch-size", "2", "--verify"]) == cli.EXIT_OK
+    names = [r["n"] for r in _query(neo4j, "MATCH (c:客戶) RETURN c.完整姓名 AS n ORDER BY n")]
+    assert names == ["李美麗", "林志強", "王小明改", "陳大文"]
+    rels = _query(neo4j, "MATCH (a:客戶)-[r:`客戶-其他資訊`]->(b) RETURN a.完整姓名 AS a, keys(r) AS k")
+    assert sorted(r["a"] for r in rels) == ["李美麗", "王小明改", "陳大文"]
+    assert all(sorted(r["k"]) == ["姓名", "完整姓名"] for r in rels)  # 客戶編碼 filtered out
+    log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
+    assert "deduplicating across pages: 5 distinct key(s) in 7 row(s)" in log

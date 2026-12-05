@@ -34,8 +34,9 @@ def test_demo_import_writes_nodes_before_relations(registry, sink):
     assert s["nodes[0]"].rows_read == 6
     assert s["nodes[1]"].rows_skipped == 1  # 林志強 has no 姓名
     rel = s["relations[0]"]
-    # 無名 has no 完整姓名, 林志強 has no 姓名: skipped. The rest all match.
-    assert (rel.rows_skipped, rel.written, rel.unmatched) == (2, 4, 0)
+    # 陳大文's two rows deduplicate to one; 無名 has no 完整姓名, 林志強 has no 姓名:
+    # skipped. The rest all match.
+    assert (rel.rows_filtered, rel.rows_skipped, rel.written, rel.unmatched) == (1, 2, 3, 0)
 
 
 def test_relations_find_nodes_from_any_page(registry, sink):
@@ -43,14 +44,16 @@ def test_relations_find_nodes_from_any_page(registry, sink):
     config = load_config(ROOT / "yaml" / "demo.yaml")
     _importer(config, registry, sink, batch_size=1).run()
     rel_rows = sum(len(rows) for kind, _, rows in sink.events if kind == "relations")
-    assert rel_rows == 4
+    assert rel_rows == 3
 
 
 def test_specs_with_the_same_source_share_one_query_per_page(registry, sink):
     config = load_config(ROOT / "yaml" / "demo.yaml")
     _importer(config, registry, sink, batch_size=4).run(["nodes"])
-    # One group (both node specs) x 2 pages (4 + 2 rows; the short page ends it).
-    assert registry.selects == 2
+    # One group (both node specs) x 2 pages (4 + 2 rows; the short page ends it),
+    # read twice: the specs deduplicate on 客戶編碼 but merge on another key,
+    # so the source is scanned once first to deduplicate across pages.
+    assert registry.selects == 2 * 2
 
 
 def test_dedup_and_merge_payload_content(registry, sink):
@@ -233,5 +236,6 @@ def test_parallel_checkpoint_and_prefetch(registry, sink, tmp_path):
     _importer(config, registry, sink, checkpoint=cp, batch_size=4, workers=3).run()
     assert cp.get("nodes[0]") == {"cursor": 6, "done": True}
     assert cp.get("relations[0]") == {"cursor": 6, "done": True}
-    # Prefetching reads ahead but issues no extra query: 2 groups x 2 pages.
-    assert registry.selects == 4
+    # Prefetching reads ahead but issues no extra query: 2 groups x 2 pages,
+    # each read twice (the first time to deduplicate across pages).
+    assert registry.selects == 8

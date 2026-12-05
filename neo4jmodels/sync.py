@@ -110,6 +110,7 @@ class DeleteSweeper:
             for task in tasks:
                 keys.setdefault(self.target_of(task), set())
             logger.info("sweep: reading the keys of %s", ", ".join(t.name for t in tasks))
+            self.planner.index_duplicates(group)
             for page, _, _ in self.planner.pages(group):
                 for task in tasks:
                     rows = prepare(task, page, quiet=True).rows

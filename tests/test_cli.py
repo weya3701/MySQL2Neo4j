@@ -30,7 +30,7 @@ def test_dry_run_succeeds_and_logs_by_config_stem(workdir):
     assert cli.main(["conf/demo.yaml", "--dry-run", "--batch-size", "2"]) == cli.EXIT_OK
     log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
     assert "status=success" in log
-    assert "relations[0] 客戶-其他資訊: read=6 filtered=0 skipped=2 written=4" in log
+    assert "relations[0] 客戶-其他資訊: read=6 filtered=1 skipped=2 written=3" in log
     assert "must-not-be-logged" not in log
     assert not (workdir / "logs" / "demo.checkpoint.json").exists()
 

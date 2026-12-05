@@ -17,6 +17,11 @@ Groups with ``incremental`` read only a window of changed rows. Every
 window's upper end is taken when the run starts, relationships first, so
 that a relationship row is never read in a run that misses its nodes.
 Rows matching ``delete_when`` are deleted from the graph instead of written.
+
+``deduplicates`` keeps the last row of a key in the whole source, not only
+in the page. When page-by-page processing would not give the same result
+(see :meth:`Task.needs_global_dedup`), a group's source is scanned once
+first to find the last row of every key.
 """
 
 from __future__ import annotations
@@ -37,9 +42,24 @@ from neo4jmodels.formatter import Formatter, build_formatter
 from neo4jmodels.rejects import RejectLog, describe_error, is_row_error
 from neo4jmodels.retry import call_with_retry
 from neo4jmodels.sink import NodeTarget, RelTarget, SchemaTarget, Sink
-from neo4jmodels.source import SourceRegistry, TableReader, build_where, max_value, window_where
+from neo4jmodels.source import (
+    SourceRegistry,
+    TableReader,
+    build_where,
+    max_value,
+    primary_key_attrs,
+    window_where,
+)
 from neo4jmodels.state import WatermarkStore, lower_bound
-from neo4jmodels.transforms import _hashable, apply_actions, is_empty, to_neo4j_row, to_neo4j_value
+from neo4jmodels.transforms import (
+    PK_FIELD,
+    _hashable,
+    apply_actions,
+    dedup_key,
+    is_empty,
+    to_neo4j_row,
+    to_neo4j_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +114,32 @@ class Task:
     name: str
     spec: SourceSpec
     formatter: Formatter
+    pk_attrs: list[str] = field(default_factory=list)
+    #: ``deduplicates`` key -> primary key of its last row in the source (``Planner.index_duplicates``).
+    latest: dict[tuple[Any, ...], Any] | None = None
+
+    def pk(self, source_row: Row) -> Any:
+        if len(self.pk_attrs) == 1:
+            return source_row[self.pk_attrs[0]]
+        return tuple(source_row[a] for a in self.pk_attrs)
+
+    def needs_global_dedup(self) -> bool:
+        """Whether page-by-page deduplication would differ from deduplicating the whole source.
+
+        It does not when duplicates write the same node or relationship (the
+        key is part of ``deduplicates``): the later page then overwrites the
+        earlier one. It does with ``create``, when the key is not part of
+        ``deduplicates`` (an earlier duplicate would write another item), and
+        when ``remove_empty_rows`` comes after ``deduplicates`` (the last row
+        may be removed, leaving the earlier one written).
+        """
+        actions = self.spec.df_action_map
+        if not actions.deduplicates:
+            return False
+        if self.spec.map_create_mode == "create" or not set(self.key_fields()) <= set(actions.deduplicates):
+            return True
+        order = actions.order
+        return "remove_empty_rows" in order[order.index("deduplicates") + 1 :]
 
     def key_fields(self) -> list[str]:
         """Fields that must be non-empty for the row to be written."""
@@ -154,7 +200,13 @@ def prepare(task: Task, page: list[Row], quiet: bool = False) -> Prepared:
     formatted = [task.formatter(r) for r in page]
     flags = [task.is_deleted(r) for r in page]
     upserts = [f for f, deleted in zip(formatted, flags, strict=True) if not deleted]
-    rows = apply_actions(upserts, task.spec.df_action_map)
+    if task.latest is not None:
+        rows_in = zip(formatted, page, flags, strict=True)
+        upserts = [{**f, PK_FIELD: task.pk(r)} for f, r, deleted in rows_in if not deleted]
+    rows = apply_actions(upserts, task.spec.df_action_map, latest=task.latest)
+    if task.latest is not None:
+        for r in rows:
+            del r[PK_FIELD]
     rows = [to_neo4j_row(r) for r in rows]
     filtered = len(upserts) - len(rows)
     key_fields = task.key_fields()
@@ -219,7 +271,8 @@ class Planner:
                     by_source[key] = group
                     groups.append(group)
                 formatter = build_formatter(spec, self.registry.env(spec.env).formatter_base_model)
-                by_source[key].tasks.append(Task(task_name(phase, index, spec), spec, formatter))
+                pk_attrs = primary_key_attrs(self.registry.model(spec.env, spec.model_name))
+                by_source[key].tasks.append(Task(task_name(phase, index, spec), spec, formatter, pk_attrs))
         return groups
 
     def schema_targets(self) -> list[SchemaTarget]:
@@ -263,6 +316,35 @@ class Planner:
         engine = self.registry.engine(group.env)
         column = group.incremental.column
         return self.retry(lambda: max_value(engine, model, column, where), f"{group.id} watermark")
+
+    def index_duplicates(self, group: Group) -> None:
+        """Set ``task.latest`` for the group's tasks that need source-wide deduplication.
+
+        Reads the whole source once (no incremental window: the last row of a
+        key may be outside it) and runs each such task up to ``deduplicates``.
+        Memory: one entry per distinct key.
+        """
+        tasks = [t for t in group.tasks if t.needs_global_dedup()]
+        if not tasks:
+            return
+        latest: dict[str, dict[tuple[Any, ...], Any]] = {t.name: {} for t in tasks}
+        rows_seen = 0
+        for page, _, _ in self.pages(group, prefetch=False):
+            rows_seen += len(page)
+            for task in tasks:
+                table = latest[task.name]
+                live = [({**task.formatter(r), PK_FIELD: task.pk(r)}) for r in page if not task.is_deleted(r)]
+                actions = task.spec.df_action_map
+                for row in apply_actions(live, actions, stop_before="deduplicates"):
+                    table[dedup_key(row, actions.deduplicates)] = row[PK_FIELD]
+        for task in tasks:
+            task.latest = latest[task.name]
+            logger.info(
+                "%s: deduplicating across pages: %d distinct key(s) in %d row(s)",
+                task.name,
+                len(task.latest),
+                rows_seen,
+            )
 
     def retry(self, fn: Callable[[], Any], description: str) -> Any:
         return call_with_retry(
@@ -440,6 +522,7 @@ class Importer:
         if window is not None and window["high"] is None:
             self.checkpoint.update(group.id, done=True)
             return
+        self.planner.index_duplicates(group)
         task_lanes = partition(group.tasks, self._targets)
         pages = self.planner.pages(group, state.get("cursor"), prefetch=self.executor.parallel, window=window)
         for page, cursor, last in pages:

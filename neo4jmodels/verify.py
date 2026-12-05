@@ -317,6 +317,7 @@ class Verifier:
         return self.stats
 
     def _run_group(self, group: Group) -> None:
+        self.planner.index_duplicates(group)
         task_lanes = [[t] for t in group.tasks]
         for page, _, _ in self.planner.pages(group, prefetch=self.executor.parallel):
             self.executor.check()

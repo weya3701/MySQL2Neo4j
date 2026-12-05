@@ -64,6 +64,15 @@ relations:
       attrs:
         fullname: 完整姓名
         name: 姓名
+        idcode: 客戶編碼
+    # Same deduplication as the nodes, so a superseded row writes no relationship;
+    # 客戶編碼 is then dropped so it is not stored on the relationship.
+    df_action_map:
+      deduplicates:
+        - 客戶編碼
+      filter_column:
+        - 完整姓名
+        - 姓名
     start_node_key:
       - 客戶
       - 完整姓名
