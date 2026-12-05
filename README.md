@@ -16,6 +16,7 @@
 * **可靠性**：只對暫時性錯誤（斷線、deadlock、Neo4j 暫時無法服務）做指數退避重試；中斷後可以用 `--resume` 從 checkpoint 接續。
 * **壞資料隔離**：Neo4j 拒收某些資料列時，只把那幾筆挑出來記錄，同一批的其他資料照常寫入。
 * **匯入後核對**：可以重新讀取來源，逐筆比對 Neo4j 中的節點與關聯，找出遺漏、屬性不一致或重複的資料。
+* **增量同步與刪除同步**：只讀取上次執行後有變動的資料列；來源中被標記刪除（軟刪除）或實際刪除（硬刪除）的資料，也會從圖中移除。
 * **平行處理**：`--workers N` 讓不同資料來源、不同目標的工作同時進行，並在寫入時預先讀取下一頁；會互相衝突的寫入仍依序執行。
 * **多資料來源**：YAML 的 `env` 可以指定不同的 MySQL 連線設定。
 * **安全性**：密碼會自動做 URL 編碼，不會出現在日誌中；Cypher 識別字一律以反引號跳脫。
@@ -83,6 +84,12 @@ nodes:
     merge_keys: [客戶, 完整姓名]       # [Label, 屬性, ...]：MERGE 的依據
     node_label: [客戶]                 # 額外加上的 Label
     map_create_mode: merge             # merge（預設）| create
+    incremental:                       # 選用：只讀取有變動的資料列（見「增量同步與刪除」）
+      column: updated_at
+      lookback: 300                    # 每次往前多讀 300 秒
+    delete_when:                       # 選用：符合所有條件的資料列會從圖中刪除
+      - {attr: is_deleted, value: 1}
+    hard_deletes: false                # 選用：--sync-deletes 時，刪除來源已不存在的節點
 
 relations:
   - model_name: DemoUser
@@ -113,11 +120,13 @@ mysql2neo4j yaml/demo.yaml --resume            # 從上次中斷的位置繼續
 mysql2neo4j yaml/demo.yaml --verify            # 匯入後逐筆核對
 mysql2neo4j yaml/demo.yaml --verify-only       # 不匯入，只核對目前的圖
 mysql2neo4j yaml/demo.yaml --workers 4         # 平行處理
+mysql2neo4j yaml/demo.yaml --full              # 增量同步的設定也讀取全部資料
+mysql2neo4j yaml/demo.yaml --sync-deletes      # 匯入後刪除來源已不存在的資料
 ```
 
 | 選項 | 說明 |
 | --- | --- |
-| `--dry-run` | 不連線 Neo4j，只記錄會執行的 Cypher（搭配 `--log-level DEBUG` 可看到完整語句） |
+| `--dry-run` | 不寫入 Neo4j，只記錄會執行的 Cypher（搭配 `--log-level DEBUG` 可看到完整語句）；除非同時使用 `--sync-deletes`，否則不會連線 Neo4j |
 | `--batch-size N` | 每頁筆數，會覆寫 YAML 的 `limit` |
 | `--only nodes\|relations` | 只執行其中一個階段 |
 | `--resume` | 讀取 `logs/<設定檔名>.checkpoint.json`，跳過已完成的部分，從記錄的游標繼續 |
@@ -125,19 +134,23 @@ mysql2neo4j yaml/demo.yaml --workers 4         # 平行處理
 | `--verify-only` | 不匯入，只做核對 |
 | `--max-rejects N` | 被拒收的資料列超過 N 筆就停止匯入，預設不限制 |
 | `--workers N` | 平行處理的工作數，預設為 1（完全依序執行） |
+| `--full` | 忽略增量同步的水位線，讀取全部資料（水位線仍會更新） |
+| `--sync-deletes` | 匯入後執行刪除清掃（只處理設定了 `hard_deletes` 的 Label 或關聯類型）；搭配 `--dry-run` 時只列出，不刪除 |
+| `--max-delete-ratio R` | 清掃要刪除的數量超過圖中總數的 R 倍時拒絕刪除，預設為 0.5 |
+| `--state-dir DIR` | 增量同步水位線的存放資料夾，預設為 `state/` |
 | `--log-dir DIR` | 日誌與 checkpoint 存放的資料夾，預設為 `logs/`（不存在時會自動建立） |
 | `--log-level` | `DEBUG`、`INFO`、`WARNING`、`ERROR` |
 | `--env-file FILE` | dotenv 檔案，預設為 `.env` |
 | `--retries N` | 暫時性錯誤的最多嘗試次數，預設為 5 |
 
-日誌會同時輸出到終端機與 `logs/<設定檔名>.log`，每一行都有時間戳記。結束時會印出每個設定的統計：讀取筆數 `read`、被 `df_action_map` 篩掉的筆數 `filtered`、因鍵值為空而略過的筆數 `skipped`、寫入筆數 `written`，以及找不到起訖節點的關聯筆數 `unmatched`。
+日誌會同時輸出到終端機與 `logs/<設定檔名>.log`，每一行都有時間戳記。結束時會印出每個設定的統計：讀取筆數 `read`、被 `df_action_map` 篩掉的筆數 `filtered`、因鍵值為空而略過的筆數 `skipped`、寫入筆數 `written`、從圖中刪除的筆數 `deleted`（軟刪除），以及找不到起訖節點的關聯筆數 `unmatched`。
 
 結束代碼：
 
 | 代碼 | 意義 |
 | --- | --- |
 | `0` | 成功，而且（若有核對）圖資料與來源一致 |
-| `1` | 失敗；匯入的 checkpoint 會保留，可以用 `--resume` 繼續 |
+| `1` | 失敗；匯入的 checkpoint 會保留，可以用 `--resume` 繼續。刪除清掃因安全檢查而拒絕執行時，也是這個代碼 |
 | `2` | 設定或環境變數有錯誤 |
 | `3` | 執行完成，但有資料沒有進入圖中：有資料列被拒收、有關聯找不到起訖節點，或核對發現差異 |
 
@@ -184,12 +197,76 @@ Python 的執行緒無法平行執行 CPU 密集的運算。這套工具的大�
 | `unmatched` | （關聯）起點或終點節點不存在 |
 | `mismatched` | 節點或關聯存在，但有屬性值和來源不同 |
 | `duplicated` | 同一個鍵值對應到不只一個節點或關聯 |
+| `undeleted` | 來源中這筆資料符合 `delete_when`，但圖中仍然存在 |
 | `graph_total` | 圖中該 Label 或關聯類型的總數，僅供參考，可用來發現來源以外的多餘資料 |
 
 * 以上都以不重複的鍵值計算。同一個鍵值在來源出現多次時，只比對最後一筆，因為匯入時最後寫入的就是那一筆。
 * 差異明細寫在 `logs/<設定檔名>.verify.jsonl`，屬性不一致時會列出各欄位的來源值與圖中的值。
 * 以 `map_create_mode: create` 建立的節點沒有鍵值，無法逐筆比對，只會回報 `graph_total`。
-* 核對需要再讀一次完整的來源，並對 Neo4j 做一次查詢，所需時間約與匯入相當。
+* 核對需要再讀一次完整的來源，並對 Neo4j 做一次查詢，所需時間約與匯入相當。即使設定了 `incremental`，核對仍會讀取全部資料。
+
+### 增量同步與刪除
+
+資料量大時，每次都全量重跑很花時間，而且來源刪掉的資料不會從圖中消失。以下三個設定可以分開使用，也可以一起使用。
+
+#### 增量更新：`incremental`
+
+```yaml
+    incremental:
+      column: updated_at   # 資料列變動時會變大的欄位：更新時間，或版本號
+      lookback: 300        # 選用，預設 0
+```
+
+* 執行開始時先查詢 `MAX(column)` 作為本次的上限，只讀取「上次的水位線 − `lookback`」到上限之間的資料列。成功後把上限存到 `state/<設定檔名>.sync.json`，作為下次的水位線。
+* `column` 必須在資料列新增或修改時一定會變大，例如 MySQL 的 `DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`（範例見 [`examples/init.sql`](examples/init.sql)）。這個欄位最好建立索引。
+* `lookback` 用來涵蓋「時間戳記較早、但較晚才 commit」的交易：日期與時間欄位以秒為單位，數字欄位則是數值差。重複讀到的資料再 MERGE 一次不會有副作用。
+* 因此，值落在「最新值 − `lookback`」之內的資料列，每次執行都會再讀一次。如果整批匯入時所有資料列寫入了同一個時間戳記，在出現更新的變動之前，每次都會重讀這整批資料。
+* 時間戳記必須由資料庫在寫入時產生（`ON UPDATE CURRENT_TIMESTAMP`），或由應用程式確實更新。SQLAlchemy 的 `onupdate` 只在透過 SQLAlchemy 更新時才會生效。
+* 第一次執行、改了該群組的資料表、條件或 `column`，或使用 `--full` 時，會讀取全部資料。`column` 為 NULL 的資料列只有讀取全部資料時才會讀到。
+* 所有群組的上限都在開始寫入前一次決定，而且關聯的上限比節點先決定。因此關聯讀到的資料列，對應的節點資料一定也在同一次執行中讀到，不會因為執行期間新增的資料而找不到起訖節點。
+* 中斷後用 `--resume` 接續時，會沿用原本的讀取範圍。`--dry-run` 會讀取水位線，但不會更新。
+* 只能用於 `map_create_mode: merge`。
+
+以 `yaml/demo.yaml` 加上 `incremental`（`lookback: 300`）、6 萬筆資料實測：全量匯入 7.1 秒；其中 100 筆變動後的增量執行讀取 105 筆，耗時 0.27 秒。
+
+注意：找不到起訖節點（`unmatched`）或被拒收（`rejected`）的資料列，在增量模式下不會自動重試；要等該資料列再次變動，或用 `--full` 重跑才會處理。這些資料列會反映在結束代碼 `3` 與日誌中。
+
+#### 軟刪除：`delete_when`
+
+```yaml
+    delete_when:
+      - {attr: is_deleted, value: 1}   # 寫法同 model_conditions；多個條件需全部符合
+```
+
+* 符合條件的資料列不會寫入，而是從圖中刪除對應的鍵值：節點用 `DETACH DELETE`（連同它的所有關聯），關聯則只刪除那一條關聯。
+* 條件是對 SQL 模型的原始欄位判斷，不需要出現在 formatter 的輸出中。
+* 被刪除的資料列不經過 `df_action_map`。同一頁中，同一個鍵值既有一般資料列又有刪除資料列時，以最後一筆為準。
+* 搭配 `incremental` 使用時，標記刪除也會更新時間戳記，所以下次增量執行就會處理。
+* 核對時，這些資料列預期「不存在」；仍在圖中的會回報為 `undeleted`。
+
+#### 硬刪除：`hard_deletes` 與 `--sync-deletes`
+
+資料列被實際 `DELETE` 掉時，增量讀取不會讀到它。設定 `hard_deletes: true` 代表「這份設定擁有這個 Label（或關聯類型）」：執行時加上 `--sync-deletes`，匯入完成後會讀取來源的所有鍵值，與圖中該 Label 的鍵值比對，刪掉圖中多出來的部分。
+
+* 來源的讀法和匯入完全相同，所以不符合 `model_conditions`、被 `df_action_map` 濾掉、鍵值為空或符合 `delete_when` 的資料列，都視為「不存在」。
+* 圖中所有帶有該 Label 與鍵值屬性的節點都在比對範圍內，包括其他程式建立的節點，因此只有在這份設定是該 Label 唯一的資料來源時才能啟用。
+* 寫入同一個 Label 的所有設定都必須啟用 `hard_deletes`，而且鍵值相同（關聯類型亦同）；否則設定檢查就會報錯。
+* 先清掃關聯類型，再清掃 Label。
+* 清掃需要讀取全部的來源鍵值，以及圖中的所有鍵值，花費的時間接近一次全量讀取，適合定期（例如每天一次）執行，不必每次增量同步都執行。
+
+安全機制：以下情況會拒絕刪除，該 Label 不會刪除任何資料，結束代碼為 `1`：
+
+* 來源完全讀不到資料，但圖中有資料（通常是連錯資料庫或條件寫錯）。
+* 要刪除的數量超過圖中總數的 50%（用 `--max-delete-ratio` 調整）。
+
+所有刪除（以及拒絕的原因）都記錄在 `logs/<設定檔名>.deletes.jsonl`。正式刪除前可以先用 `mysql2neo4j 設定檔 --dry-run --sync-deletes` 檢查：這時會連線 Neo4j 讀取鍵值，只列出會刪除的資料（`would_delete`），不會寫入或刪除任何資料。
+
+一個常見的排程方式：
+
+```bash
+mysql2neo4j sync.yaml                       # 每 5 分鐘：增量同步與軟刪除
+mysql2neo4j sync.yaml --sync-deletes        # 每天一次：另外清掃硬刪除
+```
 
 ## 專案結構
 
@@ -209,7 +286,10 @@ Python 的執行緒無法平行執行 CPU 密集的運算。這套工具的大�
 │   ├── rejects.py     # 壞資料判斷與記錄
 │   ├── verify.py      # 匯入後核對
 │   ├── concurrency.py # 平行處理：執行線分組、交易數上限
+│   ├── state.py       # 增量同步的水位線
+│   ├── sync.py        # 硬刪除清掃（--sync-deletes）
 │   ├── retry.py       # 暫時性錯誤重試
+│   ├── jsonfile.py    # checkpoint 與水位線檔案的讀寫
 │   └── checkpoint.py  # 斷點續跑
 ├── examples/          # 範例 SQLAlchemy 模型、formatter、示範資料
 ├── yaml/demo.yaml     # 範例設定

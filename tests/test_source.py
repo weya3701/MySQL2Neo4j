@@ -32,7 +32,11 @@ def test_start_offset_and_all_columns(registry):
     reader = TableReader(registry.engine("ETLSQL"), DemoUser, None, None, batch_size=10, start_offset=4)
     rows, cursor = reader.fetch(None)
     assert [r["id"] for r in rows] == [5, 6] and cursor == 6
-    assert set(rows[0]) == {"id", "fullname", "age", "idcode", "name", "created_at"}
+    assert set(rows[0]) == {"id", "fullname", "age", "idcode", "name"} | {
+        "created_at",
+        "updated_at",
+        "is_deleted",
+    }
 
 
 def test_unknown_column(registry):

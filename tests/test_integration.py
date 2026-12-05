@@ -267,3 +267,91 @@ def test_parallel_import_and_verify(mysql, neo4j, workdir):
         neo4j, "MATCH (n:平行測試) WITH n.編碼 AS k, count(*) AS c WHERE c > 1 RETURN count(k) AS n"
     )
     assert dupes[0]["n"] == 0
+
+
+SYNC_YAML = """
+nodes:
+  - model_name: DemoUser
+    formatter_conf: {attrs: {idcode: 編碼, fullname: 姓名}}
+    merge_keys: [同步客戶, 編碼]
+    incremental: {column: updated_at, lookback: 2}
+    delete_when: [{attr: is_deleted, value: 1}]
+    hard_deletes: true
+  - model_name: DemoUser
+    formatter_conf: {attrs: {name: 名}}
+    merge_keys: [同步名字, 名]
+    incremental: {column: updated_at, lookback: 2}
+relations:
+  - model_name: DemoUser
+    relation_name: 叫做
+    formatter_conf: {attrs: {idcode: 編碼, name: 名}}
+    start_key: 編碼
+    end_key: 名
+    start_node_key: [同步客戶, 編碼]
+    end_node_key: [同步名字, 名]
+    incremental: {column: updated_at, lookback: 2}
+    delete_when: [{attr: is_deleted, value: 1}]
+    hard_deletes: true
+"""
+
+
+def _codes(neo4j):
+    return [r["c"] for r in _query(neo4j, "MATCH (n:同步客戶) RETURN n.編碼 AS c ORDER BY c")]
+
+
+def _named(neo4j):
+    rows = _query(neo4j, "MATCH (a:同步客戶)-[:叫做]->(b) RETURN a.編碼 AS a, b.名 AS b ORDER BY a")
+    return [(r["a"], r["b"]) for r in rows]
+
+
+def test_incremental_sync_and_deletes(mysql, neo4j, workdir):
+    from sqlalchemy import delete, insert, update
+
+    (workdir / "sync.yaml").write_text(SYNC_YAML, encoding="utf-8")
+    with mysql.begin() as conn:  # old, distinct timestamps: 2020-01-01 00:01 ... 00:06
+        conn.execute(text("UPDATE demo_user SET updated_at = '2020-01-01' + INTERVAL id MINUTE"))
+    assert cli.main(["sync.yaml", "--verify"]) == cli.EXIT_OK
+    assert _codes(neo4j) == ["C001", "C002", "C003", "C004", "C005"]
+    state = json.loads((workdir / "state" / "sync.sync.json").read_text(encoding="utf-8"))
+    assert {g["watermark"]["__datetime__"] for g in state["groups"].values()} == {"2020-01-01T00:06:00"}
+
+    # Change, soft-delete and add rows; updated_at moves to now (onupdate / default).
+    with mysql.begin() as conn:
+        conn.execute(update(DemoUser).where(DemoUser.idcode == "C001").values(fullname="王小明二"))
+        conn.execute(update(DemoUser).where(DemoUser.idcode == "C002").values(is_deleted=True))
+        conn.execute(insert(DemoUser).values(fullname="新客戶", idcode="C006", name="小新"))
+    assert cli.main(["sync.yaml", "--verify"]) == cli.EXIT_OK
+    log = (workdir / "logs" / "sync.log").read_text(encoding="utf-8")
+    assert "incremental read updated_at from 2020-01-01 00:05:58" in log
+    # Row 6 (on the watermark, within the lookback) and the three changed rows.
+    assert "nodes[0] 同步客戶: read=4 filtered=0 skipped=0 written=3 deleted=1" in log
+    assert _codes(neo4j) == ["C001", "C003", "C004", "C005", "C006"]
+    assert _query(neo4j, "MATCH (n:同步客戶 {編碼: 'C001'}) RETURN n.姓名 AS n")[0]["n"] == "王小明二"
+    assert ("C006", "小新") in _named(neo4j) and ("C002", "美麗") not in _named(neo4j)
+
+    # Rows deleted from the table: a dry run only reports, then the sweep deletes.
+    with mysql.begin() as conn:
+        conn.execute(delete(DemoUser).where(DemoUser.idcode.in_(["C001", "C005"])))
+    assert cli.main(["sync.yaml", "--dry-run", "--sync-deletes"]) == cli.EXIT_OK
+    would = _lines(workdir / "logs" / "sync.deletes.jsonl")
+    assert {r["action"] for r in would} == {"would_delete"} and len(would) == 3
+    assert "C001" in _codes(neo4j)
+
+    assert cli.main(["sync.yaml", "--sync-deletes", "--verify"]) == cli.EXIT_OK
+    assert _codes(neo4j) == ["C003", "C004", "C006"]
+    assert _named(neo4j) == [("C003", "大文"), ("C004", "無名"), ("C006", "小新")]
+    deleted = _lines(workdir / "logs" / "sync.deletes.jsonl")
+    assert sorted(str(r["key"]) for r in deleted) == sorted(
+        [
+            str({"start": {"編碼": "C001"}, "end": {"名": "小明"}}),
+            str({"編碼": "C001"}),
+            str({"編碼": "C005"}),
+        ]
+    )
+
+    # A sweep that would delete most of a label is refused.
+    with mysql.begin() as conn:
+        conn.execute(delete(DemoUser).where(DemoUser.idcode != "C006"))
+    assert cli.main(["sync.yaml", "--sync-deletes"]) == cli.EXIT_FAILED
+    assert _codes(neo4j) == ["C003", "C004", "C006"]
+    assert "--max-delete-ratio" in (workdir / "logs" / "sync.log").read_text(encoding="utf-8")

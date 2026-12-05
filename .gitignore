@@ -3,7 +3,7 @@
 .env.*
 !.env.example
 
-# Logs and checkpoints
+# Logs and checkpoints, sync state
 logs/
 *.log
 *.checkpoint.json
@@ -29,3 +29,5 @@ htmlcov/
 Thumbs.db
 
 .aider*
+state/
+*.sync.json

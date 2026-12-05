@@ -18,6 +18,14 @@ nodes:
     #     operation: gte
     #     value: 7
     #     value_type: DateTime
+    # Incremental sync and deletes (see README "增量同步與刪除"):
+    # incremental:
+    #   column: updated_at
+    #   lookback: 300
+    # delete_when:
+    #   - attr: is_deleted
+    #     value: 1
+    # hard_deletes: true
     df_action_map:
       deduplicates:
         - 客戶編碼
