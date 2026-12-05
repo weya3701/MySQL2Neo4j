@@ -1,0 +1,51 @@
+import os
+import shutil
+
+import pytest
+
+from neo4jmodels import cli
+from tests.test_config import ROOT
+
+
+@pytest.fixture
+def workdir(tmp_path, monkeypatch, sqlite_env):
+    saved = dict(os.environ)
+    for key in list(os.environ):
+        if key.startswith(("ETLSQL", "neo_", "dbengine", "host", "db", "data_base_model", "formatter_base")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "conf").mkdir()
+    shutil.copy(ROOT / "yaml" / "demo.yaml", tmp_path / "conf" / "demo.yaml")
+    (tmp_path / ".env").write_text(
+        f"dbengine=sqlite:///{{db}}\ndb={sqlite_env.db}\ndata_base_model=examples.sql_models\n"
+        "neo_token=must-not-be-logged\n",
+        encoding="utf-8",
+    )
+    yield tmp_path
+    os.environ.clear()
+    os.environ.update(saved)
+
+
+def test_dry_run_succeeds_and_logs_by_config_stem(workdir):
+    assert cli.main(["conf/demo.yaml", "--dry-run", "--batch-size", "2"]) == cli.EXIT_OK
+    log = (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
+    assert "status=success" in log
+    assert "relations[0] 客戶-其他資訊: read=6 filtered=0 skipped=2 written=4" in log
+    assert "must-not-be-logged" not in log
+    assert not (workdir / "logs" / "demo.checkpoint.json").exists()
+
+
+def test_config_error_exit_code(workdir):
+    (workdir / "bad.yaml").write_text("nodes:\n  - model_name: X\n", encoding="utf-8")
+    assert cli.main(["bad.yaml", "--dry-run"]) == cli.EXIT_CONFIG
+    assert "merge_keys" in (workdir / "logs" / "bad.log").read_text(encoding="utf-8")
+
+
+def test_missing_neo4j_settings_is_a_config_error(workdir):
+    assert cli.main(["conf/demo.yaml"]) == cli.EXIT_CONFIG
+    assert "neo_conn" in (workdir / "logs" / "demo.log").read_text(encoding="utf-8")
+
+
+def test_bad_batch_size(workdir):
+    with pytest.raises(SystemExit):
+        cli.main(["conf/demo.yaml", "--batch-size", "0"])

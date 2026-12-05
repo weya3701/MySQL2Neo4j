@@ -1,0 +1,28 @@
+# Local MySQL + Neo4j for trying yaml/demo.yaml and for the integration tests.
+#   docker compose up -d
+#   cp .env.example .env   # then set dbpasswd=etl-pass, neo_token=testpassword
+#   mysql2neo4j yaml/demo.yaml
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: demo
+      MYSQL_USER: etl
+      MYSQL_PASSWORD: etl-pass
+    ports: ["3306:3306"]
+    volumes:
+      - ./examples/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpw"]
+      interval: 5s
+      retries: 30
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: neo4j/testpassword
+    ports: ["7474:7474", "7687:7687"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:7474 || exit 1"]
+      interval: 5s
+      retries: 30

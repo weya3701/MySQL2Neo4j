@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mysql2neo4j"
+dynamic = ["version"]
+description = "Configurable ETL from MySQL (SQLAlchemy) to Neo4j"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "SQLAlchemy>=2.0.30",
+    "PyMySQL>=1.1",
+    "neo4j>=5.28",
+    "pydantic>=2.6",
+    "PyYAML>=6.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "types-PyYAML"]
+
+[project.scripts]
+mysql2neo4j = "neo4jmodels.cli:main"
+
+[tool.setuptools]
+packages = ["neo4jmodels", "neo4jmodels.base", "examples"]
+
+[tool.setuptools.dynamic]
+version = { attr = "neo4jmodels.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: needs running MySQL and Neo4j (set M2N_IT=1)"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.10"
+packages = ["neo4jmodels"]
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+plugins = ["pydantic.mypy"]

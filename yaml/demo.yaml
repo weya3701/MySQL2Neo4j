@@ -1,19 +1,23 @@
 description: Neo4j nodes and relations demo.
 serviceVersion: 1.0
 offset: 0
-limit: 5000 
+limit: 5000
+# index (default) | constraint (unique, Neo4j 5+) | none
+schema_mode: index
 nodes:
   - env: ETLSQL
     model_name: DemoUser
     formatter_conf:
       model_name: CustomerModel
       attrs:
-        fullname: 完整姓名 
-        age: 年齡 
-        idcode: 客戶編碼 
-          # model_conditions:
-          #   - attr: name
-          #     value: WuVenArt
+        fullname: 完整姓名
+        age: 年齡
+        idcode: 客戶編碼
+    # model_conditions:
+    #   - attr: created_at
+    #     operation: gte
+    #     value: 7
+    #     value_type: DateTime
     df_action_map:
       deduplicates:
         - 客戶編碼
@@ -22,39 +26,39 @@ nodes:
         - 客戶編碼
     mode: and
     merge_keys:
-      - 客戶 
-      - 完整姓名 
+      - 客戶
+      - 完整姓名
     node_label:
-      - 客戶 
+      - 客戶
   - env: ETLSQL
     model_name: DemoUser
     formatter_conf:
       model_name: CustomerOtherModel
       attrs:
-        name: 姓名 
-        idcode: 客戶編碼 
+        name: 姓名
+        idcode: 客戶編碼
     df_action_map:
       deduplicates:
-        - 客戶編碼 
+        - 客戶編碼
     merge_keys:
-      - 客戶其他資訊 
-      - 姓名 
+      - 客戶其他資訊
+      - 姓名
     node_label:
-      - 客戶其他資訊 
+      - 客戶其他資訊
 relations:
   - env: ETLSQL
-    model_name: DemoUser 
-    relation_name: 客戶-其他資訊 
-    start_key: 完整姓名 
+    model_name: DemoUser
+    relation_name: 客戶-其他資訊
+    start_key: 完整姓名
     end_key: 姓名
     formatter_conf:
       model_name: CustomerRel
       attrs:
-        fullname: 完整姓名 
-        name: 姓名 
+        fullname: 完整姓名
+        name: 姓名
     start_node_key:
-      - 客戶 
-      - 完整姓名 
+      - 客戶
+      - 完整姓名
     end_node_key:
-      - 客戶其他資訊 
-      - 姓名 
+      - 客戶其他資訊
+      - 姓名
